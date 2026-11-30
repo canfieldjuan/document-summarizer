@@ -4,7 +4,7 @@ This Linux qualification crate implements the synthesis-text worked example from
 
 `Invocation::prepare` takes the actual typed request, existing-instance identity, and a harness evidence sink. It records the logical reservation and produces an unsigned signing request. The sink receives a terminal record under that reservation even when the request binding fails or the proposal is dropped. `preflight_request` consumes the invocation and signed envelope, takes a per-invocation cancellation flag and monotonic deadline, and returns Doc Sum's synchronous result. The caller sets the flag once to cancel.
 
-Only the client owns the physical budget. The worker checks five native tokenizer requests and replies in order. A receipt distinguishes a reservation, submission to HTTP, bytes received and a checked reply. The peer independently establishes arrival. A worker has up to one second to finish cleanup after cancellation or deadline. On expiry the sink records unconfirmed cleanup. The worker cannot write to the sink or obtain another invocation. This grace period is specific to the offline harness.
+Only the client owns the physical budget. The worker checks five native tokenizer requests and replies in order. A receipt distinguishes a reservation, a call to Hyper’s send_request method, bytes received and a checked reply. The peer independently establishes arrival. A worker has up to one second to finish cleanup after cancellation or deadline. On expiry the sink records unconfirmed cleanup. The worker cannot write to the sink or obtain another invocation. This grace period is specific to the offline harness.
 
 ## Qualification entry points
 

@@ -2571,7 +2571,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "local-connect-model-client"
 version = "0.1.0"
-source = "git+https://github.com/canfieldjuan/local-connect-model-client?rev=cf59ae183eadf7f55fd8775e12433250d476bb60#cf59ae183eadf7f55fd8775e12433250d476bb60"
+source = "git+https://github.com/canfieldjuan/local-connect-model-client?rev=12b9069480ff13c2d0435ac2a80ac770961e099d#12b9069480ff13c2d0435ac2a80ac770961e099d"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2595,7 +2595,7 @@ dependencies = [
 [[package]]
 name = "local-connect-model-primitives"
 version = "0.1.0"
-source = "git+https://github.com/canfieldjuan/local-connect-model-client?rev=cf59ae183eadf7f55fd8775e12433250d476bb60#cf59ae183eadf7f55fd8775e12433250d476bb60"
+source = "git+https://github.com/canfieldjuan/local-connect-model-client?rev=12b9069480ff13c2d0435ac2a80ac770961e099d#12b9069480ff13c2d0435ac2a80ac770961e099d"
 dependencies = [
  "libc",
  "serde",

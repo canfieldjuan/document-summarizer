@@ -81,7 +81,7 @@ def run(peer, client, template, case, result):
             assert [r["path"] for r in observed] == (["/v1/models", "/props", "/tokenize"])[:count]
             assert [r["sha256"] for r in observed] == [peer.sha(b) for b in ([b"", b"", bodies[0]])[:count]]
             assert all(r["authenticated"] for r in observed)
-            assert [r["request_sha256"] for r in received["exchanges"] if r["submitted_to_http"]] == [r["sha256"] for r in observed]
+            assert [r["request_sha256"] for r in received["exchanges"] if r["http_send_attempted"]] == [r["sha256"] for r in observed]
             trial = received["client_trial"]
             assert trial["refusal"] == ("G1CompletionForbidden" if case == "completion" else "G1Step")
             assert trial.get("consumed") is True if case == "incomplete" else trial["reuse"] == "SessionSpent"
@@ -95,18 +95,18 @@ def run(peer, client, template, case, result):
         assert [x["method"] for x in observed] == (["GET", "GET"] + ["POST"] * 5)[:count]
         assert [x["sha256"] for x in observed] == [peer.sha(x) for x in ([b"", b""] + bodies)[:count]]
         assert all(row["authenticated"] for row in observed)
-        dispatched = [r for r in receipt["exchanges"] if r["submitted_to_http"]]
-        assert [r["request_sha256"] for r in dispatched] == [r["sha256"] for r in observed]
+        attempted = [r for r in receipt["exchanges"] if r["http_send_attempted"]]
+        assert [r["request_sha256"] for r in attempted] == [r["sha256"] for r in observed]
         assert receipt["bindings"] == proposal
         if case == "cold":
             assert received["error"] is None and receipt["prompt_tokens"] == 142
             assert receipt["client_cause"] is None and receipt["code"] is None
-            rows = dispatched[2:]
+            rows = attempted[2:]
             assert [r["response_sha256"] for r in rows] == [peer.sha(b) for b in replies]
             assert [r["checked_input_tokens"] for r in rows] == [19, 28, 52, 17, 26]
             assert sum(r["received_octets"] for r in rows) == 583
             assert sum(r["request_octets"] for r in rows) == 528
-            assert all(r["received_octets"] > 0 for r in dispatched[:2])
+            assert all(r["received_octets"] > 0 for r in attempted[:2])
         else:
             code, cause = {
                 "oversized-identity": ("G1_TRANSPORT_FAILED", "ExchangeFailed"),
@@ -122,8 +122,8 @@ def run(peer, client, template, case, result):
             else:
                 assert "delivery_unknown" not in receipt["client_cause"]
             if case in ("changed-reply", "wrong-status"):
-                assert dispatched[-1]["received_octets"] == (len(b'{"tokens":[-1]}') if case == "changed-reply" else len(replies[2]))
-                assert dispatched[-1]["checked_input_tokens"] is None
+                assert attempted[-1]["received_octets"] == (len(b'{"tokens":[-1]}') if case == "changed-reply" else len(replies[2]))
+                assert attempted[-1]["checked_input_tokens"] is None
 
 
 def main():
