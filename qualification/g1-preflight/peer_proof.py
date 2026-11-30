@@ -14,7 +14,14 @@ import tomllib
 HERE = Path(__file__).resolve().parent
 CLIENT_TRIALS = ("completion", "repeated", "wrong-order", "changed-body", "incomplete")
 CASES = ("cold", "release-key", "old-annex", "oversized-identity", "changed-reply", "wrong-status",
-         "cancel-before", "cancel-after", "deadline-after", "disconnect") + CLIENT_TRIALS
+         "cancel-before", "cancel-after", "deadline-after", "disconnect", "socket-gone") + CLIENT_TRIALS
+
+
+def check_observed_attempts(exchanges, observed):
+    attempted = [row for row in exchanges if row["http_send_attempted"]]
+    assert [row["request_sha256"] for row in attempted] == [row["sha256"] for row in observed], (
+        "HTTP attempt digests differ from peer captures")
+    return attempted
 
 
 def run(peer, client, template, case, result):
@@ -48,6 +55,10 @@ def run(peer, client, template, case, result):
             raise AssertionError("signer accepted the old numeric annex")
         envelope = (peer.make_permit(substituted, "valid") if case == "old-annex"
                     else peer.sign_docsum_proposal(client, target, sock, proposal))
+        observer_socket = sock
+        if case == "socket-gone":
+            # Withhold the fixture address from connect(), keeping the peer alive for the barrier.
+            observer_socket = sock.rename(sock.with_name("observer.sock"))
         peer.send_line(proc, envelope)
         if held:
             until = time.monotonic() + 2
@@ -61,7 +72,7 @@ def run(peer, client, template, case, result):
         received = peer.read_reply(proc)
         if held:
             os.write(gate, b'R')
-        peer.barrier(sock)
+        peer.barrier(observer_socket)
         capture = peer.capture(root)
         pids = [json.loads(x) for x in (root / "pids.jsonl").read_text().splitlines()]
         assert pids[-1] == os.getpid() and pids[:-1] == [proc.pid] * len(capture)
@@ -81,7 +92,7 @@ def run(peer, client, template, case, result):
             assert [r["path"] for r in observed] == (["/v1/models", "/props", "/tokenize"])[:count]
             assert [r["sha256"] for r in observed] == [peer.sha(b) for b in ([b"", b"", bodies[0]])[:count]]
             assert all(r["authenticated"] for r in observed)
-            assert [r["request_sha256"] for r in received["exchanges"] if r["http_send_attempted"]] == [r["sha256"] for r in observed]
+            check_observed_attempts(received["exchanges"], observed)
             trial = received["client_trial"]
             assert trial["refusal"] == ("G1CompletionForbidden" if case == "completion" else "G1Step")
             assert trial.get("consumed") is True if case == "incomplete" else trial["reuse"] == "SessionSpent"
@@ -95,9 +106,13 @@ def run(peer, client, template, case, result):
         assert [x["method"] for x in observed] == (["GET", "GET"] + ["POST"] * 5)[:count]
         assert [x["sha256"] for x in observed] == [peer.sha(x) for x in ([b"", b""] + bodies)[:count]]
         assert all(row["authenticated"] for row in observed)
-        attempted = [r for r in receipt["exchanges"] if r["http_send_attempted"]]
-        assert [r["request_sha256"] for r in attempted] == [r["sha256"] for r in observed]
+        attempted = check_observed_attempts(receipt["exchanges"], observed)
         assert receipt["bindings"] == proposal
+        if case == "socket-gone":
+            row, = receipt["exchanges"]
+            assert row["operation"] == "verify_models" and row["http_send_attempted"] is False
+            assert row["status"] is None and row["response_sha256"] is None and row["received_octets"] == 0
+            assert lease is not None
         if case == "cold":
             assert received["error"] is None and receipt["prompt_tokens"] == 142
             assert receipt["client_cause"] is None and receipt["code"] is None
@@ -114,6 +129,7 @@ def run(peer, client, template, case, result):
                 "changed-reply": ("G1_CHECKER_FAILED", "G1Checker"), "wrong-status": ("G1_CHECKER_FAILED", "G1Checker"),
                 "cancel-before": ("G1_CANCELLED", "ExchangeCancelled"), "cancel-after": ("G1_CANCELLED", "ExchangeCancelled"),
                 "deadline-after": ("G1_DEADLINE", "ExchangeDeadline"), "disconnect": ("G1_TRANSPORT_FAILED", "ExchangeFailed"),
+                "socket-gone": ("G1_TRANSPORT_FAILED", "Io"),
             }[case]
             assert received["error"] == {"code": code, "recoverable": False} and receipt["code"] == code
             assert receipt["client_cause"]["type"] == cause
