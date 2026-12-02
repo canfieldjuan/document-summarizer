@@ -529,3 +529,41 @@ fn save_capture(name: &str, bytes: &[u8]) {
         .write_all(bytes)
         .unwrap();
 }
+
+#[test]
+fn public_g1_preflight_reuses_the_native_wire_rows_and_capacity_boundary() {
+    let request = framing_request(PipelineStage::Synthesize, ModelOutputFormat::Text);
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("native_request_fixtures.json")).unwrap();
+    let recorded = &vectors["cases"]["qualified_closed-synthesize-text"];
+    let mut rows = Vec::new();
+    let mut exchange = |body: Vec<u8>| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let response = serde_json::to_vec(
+            &serde_json::json!({"tokens": parsed["content"].as_str().unwrap().as_bytes()}),
+        )
+        .unwrap();
+        rows.push(String::from_utf8(body).unwrap());
+        Ok(response)
+    };
+    assert_eq!(
+        native_request::SharedRequestEncoder::cold_preflight(&request, 2154, &mut exchange)
+            .unwrap(),
+        142
+    );
+    assert_eq!(rows.len(), 5);
+    for (row, expected) in rows.iter().zip(recorded.as_array().unwrap()) {
+        assert_eq!(row, expected.as_str().unwrap());
+    }
+    assert_eq!(
+        native_request::check_preflight_capacity(142, 1500, 2153)
+            .unwrap_err()
+            .code,
+        "MODEL_CONTEXT_EXCEEDED"
+    );
+    let bad = native_request::SharedRequestEncoder::cold_preflight(&request, 32768, |_| {
+        Ok(br#"{"tokens":[-1]}"#.to_vec())
+    })
+    .unwrap_err();
+    assert_eq!(bad.code, "MODEL_RESPONSE_INVALID");
+}

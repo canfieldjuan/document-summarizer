@@ -231,6 +231,36 @@ impl SharedRequestEncoder {
         .map(Self)
     }
 
+    /// Qualification-only cold preflight. The native serializer creates every body.
+    /// The bounded client returns the checked raw response to the native decoder.
+    #[cfg(any(feature = "connect-proof-runtime", test))]
+    pub fn cold_preflight(
+        request: &ModelRequest,
+        context: u32,
+        mut exchange: impl FnMut(Vec<u8>) -> Result<Vec<u8>, ModelRuntimeFailure>,
+    ) -> Result<u32, ModelRuntimeFailure> {
+        response_format(&request.output_format)?;
+        let mut tokenize = |text: &str, special: bool| {
+            let body = serde_json::to_vec(&TokenizeRequest::new(text, special)).map_err(|_| {
+                failure(
+                    "MODEL_REQUEST_INVALID",
+                    "Cannot encode tokenizer request",
+                    false,
+                )
+            })?;
+            let raw = exchange(body)?;
+            let reply: TokenizeResponse =
+                decode_bounded_json(raw.as_slice(), MAX_TOKENIZE_RESPONSE_BYTES)?;
+            Ok(reply.tokens)
+        };
+        let framing = Self::load(&mut tokenize)?;
+        let prompt = framing.0.compose(
+            tokenize(&request.system_prompt, false)?,
+            tokenize(&request.user_prompt, false)?,
+        )?;
+        check_preflight_capacity(prompt.len(), request.max_output_tokens, context)
+    }
+
     /// Serialize the projected schema, whose `serde_json::Value` sorts object keys.
     /// A writer that requires declaration order must pass its typed schema directly to `encode`.
     pub fn completion_bytes(
@@ -285,6 +315,28 @@ impl SharedRequestEncoder {
                 false,
             )
         })
+    }
+}
+
+pub(super) fn check_preflight_capacity(
+    input: usize,
+    output: u32,
+    context: u32,
+) -> Result<u32, ModelRuntimeFailure> {
+    use super::qwen_tokenizer::{request_fits_context, TOKENIZER_FRAMING_RESERVE_TOKENS};
+    let input = u32::try_from(input).map_err(|_| {
+        failure(
+            "MODEL_CONTEXT_EXCEEDED",
+            "GGUF prompt token count exceeds the supported range",
+            false,
+        )
+    })?;
+    if request_fits_context(input, output, context) {
+        Ok(input)
+    } else {
+        Err(failure("MODEL_CONTEXT_EXCEEDED", format!(
+            "Direct GGUF request needs {input} input tokens plus {output} output tokens and {TOKENIZER_FRAMING_RESERVE_TOKENS} framing tokens, exceeding the qualified {context}-token context"
+        ), false))
     }
 }
 
