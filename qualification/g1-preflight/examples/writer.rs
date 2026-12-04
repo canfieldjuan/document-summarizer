@@ -64,11 +64,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Instant::now() + Duration::from_secs(8),
         )
     });
-    let writer = budget.observation();
+    let mut writer = budget.observation();
+    // The observer frame carries the writer row once, alongside its budget counters.
+    let preflights = writer
+        .as_object_mut()
+        .expect("budget observation")
+        .remove("preflights")
+        .expect("writer preflight rows");
     println!(
         "{}",
         json!({"error":decision.err().map(|e| json!({"code":e.code,"recoverable":e.recoverable})),
-        "record":writer["preflights"][0], "writer":writer})
+        "record":preflights[0], "writer":writer})
     );
     io::stdout().flush()?;
     finish(&mut input)?;
