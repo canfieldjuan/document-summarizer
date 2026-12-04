@@ -32,6 +32,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn target_rejects_unknown_identity_frame_fields() {
+        let identity = serde_json::json!({
+            "pid": 1, "start_time": 10, "boot_id": "00000000-0000-4000-8000-000000000001"
+        });
+        let mut target = serde_json::json!({
+            "host": identity, "server": identity, "start_id": "00000000-0000-4000-8000-000000000002"
+        });
+        assert!(serde_json::from_value::<Target>(target.clone()).is_ok());
+        target["unbound"] = true.into();
+        assert!(serde_json::from_value::<Target>(target).is_err());
+    }
+
+    #[test]
     fn frame_requires_a_complete_line_within_its_bound() {
         assert_eq!(frame(&mut &b"abc\n"[..], 3).unwrap(), b"abc");
         assert!(frame(&mut &b"abc"[..], 3).is_err());
