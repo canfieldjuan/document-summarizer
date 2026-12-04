@@ -1,0 +1,18 @@
+[package]
+name = "doc-sum-g1-preflight"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A separate qualification crate. The desktop application never depends on this adapter.
+[dependencies]
+document-summarizer = { path = "../../src-tauri", default-features = false, features = ["connect-proof-runtime"] }
+local-connect-model-client = { git = "https://github.com/canfieldjuan/local-connect-model-client", rev = "12b9069480ff13c2d0435ac2a80ac770961e099d" }
+local-connect-model-primitives = { git = "https://github.com/canfieldjuan/local-connect-model-client", rev = "12b9069480ff13c2d0435ac2a80ac770961e099d" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+sha2 = "=0.10.9"
+tokio = {version = "=1.53.1", features = ["rt", "time", "net"]}
+
+[dev-dependencies]
+tempfile = "3.27"

@@ -144,6 +144,57 @@ impl QualificationBudget {
         budget.writer_requests = Some((generations, probes));
         Ok(Arc::new(budget))
     }
+    /// Plan one synthesis preflight, with generation capacity zero.
+    pub fn single_writer_preflight(planned: &ModelRequest) -> Result<Self, ModelRuntimeFailure> {
+        let mut budget = Self::with_limits(0, 1);
+        budget.writer_requests = Some((
+            HashSet::new(),
+            HashSet::from([qualification_request_hash(planned)?]),
+        ));
+        Ok(budget)
+    }
+
+    /// The delegate borrows the selected row while this owner holds its lock.
+    pub fn preflight_reserved(
+        &self,
+        r: &ModelRequest,
+        delegate: impl FnOnce(
+            &ModelRequest,
+            usize,
+            &mut serde_json::Value,
+        ) -> Result<(), ModelRuntimeFailure>,
+    ) -> Result<(), ModelRuntimeFailure> {
+        let mut state = self.state.lock().unwrap();
+        self.admit_operation(&mut state, &r.stage, QualificationOperation::Preflight)?;
+        let request_hash = self.bind_writer_request(&mut state, r, false)?;
+        if state.preflights.len() >= self.preflight_limit {
+            state.stopped = Some("QUALIFICATION_PREFLIGHT_CEILING".into());
+            return Err(qualification_failure("QUALIFICATION_PREFLIGHT_CEILING"));
+        }
+        let i = state.preflights.len();
+        let mut reservation =
+            serde_json::json!({"stage":r.stage,"ordinal":r.ordinal,"decision":"pending"});
+        if let Some(hash) = request_hash {
+            reservation["request_sha256"] = hash.into();
+        }
+        state.preflights.push(reservation);
+        let result = delegate(r, i + 1, &mut state.preflights[i]);
+        state.preflights[i]["decision"] = serde_json::json!(match &result {
+            Ok(_) => "accepted",
+            Err(e) => &e.code,
+        });
+        if let Err(e) = &result {
+            // Failed capacity probes are part of the existing owning budget search.
+            if !matches!(
+                e.code.as_str(),
+                "MODEL_CONTEXT_EXCEEDED" | "MODEL_OUTPUT_BUDGET_EXCEEDED"
+            ) {
+                state.stopped = Some(e.code.clone());
+            }
+        }
+        result
+    }
+
     fn with_limits(completion_limit: usize, preflight_limit: usize) -> Self {
         Self {
             completion_limit,
@@ -319,36 +370,8 @@ impl ModelRuntime for QualificationRuntime {
         result
     }
     fn preflight_request(&self, r: &ModelRequest) -> Result<(), ModelRuntimeFailure> {
-        let mut state = self.budget.state.lock().unwrap();
         self.budget
-            .admit_operation(&mut state, &r.stage, QualificationOperation::Preflight)?;
-        let request_hash = self.budget.bind_writer_request(&mut state, r, false)?;
-        if state.preflights.len() >= self.budget.preflight_limit {
-            state.stopped = Some("QUALIFICATION_PREFLIGHT_CEILING".into());
-            return Err(qualification_failure("QUALIFICATION_PREFLIGHT_CEILING"));
-        }
-        let i = state.preflights.len();
-        let mut reservation =
-            serde_json::json!({"stage":r.stage,"ordinal":r.ordinal,"decision":"pending"});
-        if let Some(hash) = request_hash {
-            reservation["request_sha256"] = hash.into();
-        }
-        state.preflights.push(reservation);
-        let result = self.inner.preflight_request(r);
-        state.preflights[i]["decision"] = serde_json::json!(match &result {
-            Ok(_) => "accepted",
-            Err(e) => &e.code,
-        });
-        if let Err(e) = &result {
-            // Failed capacity probes are part of the existing owning budget search.
-            if !matches!(
-                e.code.as_str(),
-                "MODEL_CONTEXT_EXCEEDED" | "MODEL_OUTPUT_BUDGET_EXCEEDED"
-            ) {
-                state.stopped = Some(e.code.clone());
-            }
-        }
-        result
+            .preflight_reserved(r, |selected, _, _| self.inner.preflight_request(selected))
     }
     fn request_owner_contract(&self, contract: &str) -> String {
         self.inner.request_owner_contract(contract)

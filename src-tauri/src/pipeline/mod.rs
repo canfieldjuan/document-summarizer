@@ -10,6 +10,10 @@ pub mod ingest;
 pub mod llama_cpp;
 pub mod model;
 pub mod model_settings;
+#[cfg(any(test, feature = "connect-proof-runtime"))]
+pub(crate) mod native_request;
+#[cfg(any(test, feature = "connect-proof-runtime"))]
+pub use native_request::SharedRequestEncoder;
 pub mod normalize;
 pub mod parser;
 pub mod profile_suggestion;
