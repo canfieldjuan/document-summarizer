@@ -8,7 +8,9 @@ Only the client owns the physical budget. The worker checks five native tokenize
 
 ## Qualification entry points
 
-The `worked` example is the test driver. The synthetic and unprovisioned binaries must come from the same locked sources using the existing client proof's synthetic-key substitution in an isolated copy. The checked-in release anchor remains unprovisioned. No host discovery or service startup is needed.
+The `worked` example exercises the standalone adapter. The `writer` example reads the frozen public synthesis request and runs the same adapter through the shared writer reservation. The writer records the native receipt and the terminal decision on that reservation. Run `cargo test --locked --example writer` from this crate on Linux to exercise the offline writer controls.
+
+For synthetic peer qualification, the synthetic and unprovisioned binaries must come from the same locked sources using the existing client proof's synthetic-key substitution in an isolated copy. The checked-in release anchor remains unprovisioned. No host discovery or service startup is needed.
 
 `peer_proof.py` takes `--client-source` (the clean pinned observer checkout), `--release`, `--synthetic`, `--template` (the existing pinned template), and `--results` (a fresh directory). It exercises the adapter and separately labels the low-level client refusal trials. Each case uses an owned Unix fixture peer. The observer checks lease availability while the driver is still alive and excludes the drain request from its wire transcript. The preflight fixture also has Rust tests at the Doc Sum framing owner and in the client G1 module.
 

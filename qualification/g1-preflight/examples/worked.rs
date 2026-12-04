@@ -1,5 +1,8 @@
 //! Isolated proof driver. Reads one registration identity frame and one signed envelope.
 #[cfg(target_os = "linux")]
+#[path = "support/protocol.rs"]
+mod protocol;
+#[cfg(target_os = "linux")]
 #[path = "support/sequence.rs"]
 mod sequence;
 #[cfg(target_os = "linux")]
@@ -9,13 +12,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ModelOutputFormat, ModelRequest, ModelRuntimeFailure, PipelineStage,
     };
     use local_connect_model_client::g1::ENVELOPE_BYTES;
-    use local_connect_model_primitives::{
-        identity::Identity, profile::CanonicalProfile, start_request::HostConfig,
-    };
-    use serde::Deserialize;
+    use local_connect_model_primitives::{profile::CanonicalProfile, start_request::HostConfig};
+    use protocol::{finish, frame, Target};
     use serde_json::{json, Value};
     use std::{
-        io::{self, BufRead, Read, Write},
+        io::{self, Write},
         path::PathBuf,
         sync::{
             atomic::{AtomicBool, Ordering},
@@ -52,23 +53,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             Ok(())
         }
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Target {
-        host: Identity,
-        server: Identity,
-        start_id: String,
-    }
-    fn frame(reader: &mut impl BufRead, cap: usize) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        reader
-            .take((cap + 1) as u64)
-            .read_until(b'\n', &mut bytes)?;
-        if bytes.pop() != Some(b'\n') {
-            return Err(io::Error::other("invalid proof frame"));
-        }
-        Ok(bytes)
     }
     let root = PathBuf::from(std::env::args_os().nth(1).ok_or("fixture root required")?);
     let mode = std::env::args().nth(2).ok_or("scenario required")?;
@@ -116,9 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let result = sequence::check(p, &frame(&mut input, ENVELOPE_BYTES)?, &mode)?;
         println!("{result}");
         io::stdout().flush()?;
-        if frame(&mut input, 16)? != b"finish" {
-            return Err("missing drain acknowledgement".into());
-        }
+        finish(&mut input)?;
         return Ok(());
     }
     let mut sink = Sink {
@@ -156,9 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         json!({"error":res.err().map(|f|json!({"code":f.code,"recoverable":f.recoverable})), "record":sink.terminal})
     );
     io::stdout().flush()?;
-    if frame(&mut input, 16)? != b"finish" {
-        return Err("missing proof drain acknowledgement".into());
-    }
+    finish(&mut input)?;
     Ok(())
 }
 #[cfg(not(target_os = "linux"))]
