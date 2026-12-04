@@ -9,7 +9,14 @@ fn byte_tokens(text: &str, _: bool) -> Result<Vec<u32>, ModelRuntimeFailure> {
 fn nested_c9_schema_keeps_required_order_on_both_native_wires() {
     let output = ModelOutputFormat::JsonSchema {
         name: "document_claim_comparisons_v5".into(),
-        schema: json!({"$defs":{"z":{},"a":{}},"properties":{"a":{},"z":{"items":{"required":["y","b"],"properties":{"b":{},"y":{}}}}},"required":["z","a"]}),
+        schema: json!({
+            "$defs": {"z": {}, "a": {}},
+            "properties": {
+                "a": {},
+                "z": {"anyOf": [{"properties": {"b": {}, "y": {}}, "required": ["y", "b"]}]}
+            },
+            "required": ["z", "a"]
+        }),
     };
     let request = framing_request(PipelineStage::Verify, output);
     let shared = SharedRequestEncoder::load(byte_tokens)
@@ -22,11 +29,14 @@ fn nested_c9_schema_keeps_required_order_on_both_native_wires() {
         8192,
         Some(&shared),
     );
-    let ending = br#","json_schema":{"$defs":{"a":{},"z":{}},"properties":{"z":{"items":{"properties":{"y":{},"b":{}},"required":["y","b"]}},"a":{}},"required":["z","a"]}}"#;
+    let ending = concat!(
+        r#","json_schema":{"$defs":{"a":{},"z":{}},"properties":{"z":{"anyOf":["#,
+        r#"{"properties":{"y":{},"b":{}},"required":["y","b"]}]},"a":{}},"required":["z","a"]}}"#,
+    );
     assert_eq!(received[6], shared);
     for wire in &received[5..] {
         assert!(
-            wire.ends_with(ending),
+            wire.ends_with(ending.as_bytes()),
             "C9 decoder property order changed at the peer"
         );
     }
@@ -43,7 +53,13 @@ struct Case {
 #[ignore = "requires the frozen C9 request inventory and independent wire digests"]
 fn archived_structured_c9_wire_parity() {
     let input = std::env::var_os("DOC_SUM_C9_WIRE_CASES").expect("frozen C9 cases path required");
-    let cases: [Case; 30] = serde_json::from_slice(&fs::read(input).unwrap()).unwrap();
+    let bytes = fs::read(input).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        "8e136a2d2424ba9ecba5150a4136ea77600465b3f853f36b23e66595f6386a55",
+        "use the pinned requests and wire digests from scripts/prepare-c9-wire-parity.py"
+    );
+    let cases: [Case; 30] = serde_json::from_slice(&bytes).unwrap();
     let encoder = SharedRequestEncoder::load(byte_tokens).unwrap();
     let mut refused = Vec::new();
     let mut mismatches = Vec::new();
