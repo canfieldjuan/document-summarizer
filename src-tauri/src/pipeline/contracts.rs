@@ -382,7 +382,11 @@ pub struct ChunkedDocument {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(feature = "connect-proof-runtime", test), derive(Serialize))]
+#[cfg_attr(
+    any(feature = "connect-proof-runtime", test),
+    derive(Serialize, Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct ModelRequest {
     pub stage: PipelineStage,
     pub ordinal: u32,
@@ -394,7 +398,11 @@ pub struct ModelRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(any(feature = "connect-proof-runtime", test), derive(Serialize))]
+#[cfg_attr(
+    any(feature = "connect-proof-runtime", test),
+    derive(Serialize, Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub enum ModelOutputFormat {
     #[default]
     Text,
