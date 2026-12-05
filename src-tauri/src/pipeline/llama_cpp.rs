@@ -3,7 +3,7 @@ use crate::pipeline::contracts::{
     ModelTokenUsage, ModelTransportAttempt, PipelineStage,
 };
 use crate::pipeline::control::{ExecutionControl, UNCONTROLLED_EXECUTION};
-use crate::pipeline::model::response_format;
+use crate::pipeline::model::{response_format, DecoderSchema};
 use crate::pipeline::native_request::{
     self, failure, CompletionResponse, FramingPolicy, PromptFraming, TokenizeRequest,
     TokenizeResponse, MAX_RESPONSE_BYTES, MAX_TOKENIZE_RESPONSE_BYTES,
@@ -545,7 +545,7 @@ impl LlamaCppRuntime {
         &self,
         request: &ModelRequest,
         prompt: &[u32],
-        schema: Option<serde_json::Value>,
+        schema: Option<DecoderSchema>,
         timeout: Duration,
     ) -> Result<CompletionResponse, ModelRuntimeFailure> {
         let response = self

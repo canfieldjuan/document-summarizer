@@ -1,7 +1,7 @@
 //! Native Qwen framing and wire representation shared by native transports.
 //! No process, credentials, socket, HTTP client or lifecycle owner lives here.
 use super::contracts::{ModelRequest, ModelRuntimeFailure, ModelTokenUsage};
-use super::model::response_format;
+use super::model::{response_format, DecoderSchema};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -168,8 +168,8 @@ impl PromptFraming {
         &self,
         request: &ModelRequest,
         prompt: &'a [u32],
-        schema: Option<serde_json::Value>,
-    ) -> CompletionRequest<'a> {
+        schema: Option<DecoderSchema>,
+    ) -> CompletionRequest<'a, DecoderSchema> {
         self.wire_request(
             prompt,
             request.max_output_tokens,
@@ -261,8 +261,7 @@ impl SharedRequestEncoder {
         check_preflight_capacity(prompt.len(), request.max_output_tokens, context)
     }
 
-    /// Serialize the projected schema, whose `serde_json::Value` sorts object keys.
-    /// A writer that requires declaration order must pass its typed schema directly to `encode`.
+    /// Write the projected decoder schema directly so C9 retains its declared property order.
     pub fn completion_bytes(
         &self,
         request: &ModelRequest,
@@ -477,7 +476,7 @@ pub(super) struct TokenizeResponse {
 }
 
 #[derive(Serialize)]
-pub(super) struct CompletionRequest<'a, S = serde_json::Value> {
+pub(super) struct CompletionRequest<'a, S> {
     prompt: &'a [u32],
     n_predict: u32,
     temperature: f32,

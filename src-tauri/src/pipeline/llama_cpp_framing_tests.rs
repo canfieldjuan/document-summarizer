@@ -14,16 +14,17 @@ fn raw_completion_seam_preserves_whitespace() {
 }
 fn capture_native_framed_request(
     policy: FramingPolicy,
-    stage: PipelineStage,
-    output_format: ModelOutputFormat,
-) -> (Value, Vec<Vec<u8>>) {
+    request: &ModelRequest,
+    context_tokens: u32,
+    shared_body: Option<&[u8]>,
+) -> Vec<Vec<u8>> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let frames = 6 + usize::from(shared_body.is_some());
     let server = thread::spawn(move || {
-        let mut completion = Value::Null;
         let mut wire_bytes = Vec::new();
-        for index in 0..6 {
+        for index in 0..frames {
             let deadline = Instant::now() + Duration::from_secs(10);
             let (mut stream, _) = loop {
                 match listener.accept() {
@@ -48,7 +49,7 @@ fn capture_native_framed_request(
                 bytes.extend_from_slice(&b[..n]);
                 if let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
                     let header = String::from_utf8_lossy(&bytes[..end]);
-                    assert!(header.starts_with(if index == 5 {
+                    assert!(header.starts_with(if index >= 5 {
                         "POST /completion "
                     } else {
                         "POST /tokenize "
@@ -72,10 +73,9 @@ fn capture_native_framed_request(
             }
             wire_bytes.push(bytes[offset..offset + length].to_vec());
             let body: Value = serde_json::from_slice(&bytes[offset..offset + length]).unwrap();
-            let response = if index == 5 {
-                completion = body;
+            let response = if index >= 5 {
                 json!({"content":"ok", "tokens_predicted":1,
-                    "tokens_evaluated":completion["prompt"].as_array().unwrap().len(),
+                    "tokens_evaluated":body["prompt"].as_array().unwrap().len(),
                     "truncated":false, "stop_type":"word"})
             } else {
                 assert_eq!(body["parse_special"], index < 3);
@@ -83,9 +83,10 @@ fn capture_native_framed_request(
             }.to_string();
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
         }
-        (completion, wire_bytes)
+        wire_bytes
     });
     let mut runtime = LlamaCppRuntime::for_test(url, "fixture".into());
+    runtime.context_tokens = context_tokens;
     runtime.prompt_framing = load_prompt_framing(
         &runtime.client,
         &runtime.base_url,
@@ -93,9 +94,18 @@ fn capture_native_framed_request(
         policy,
     )
     .unwrap();
-    runtime
-        .generate(&framing_request(stage, output_format))
-        .unwrap();
+    runtime.generate(request).unwrap();
+    if let Some(body) = shared_body {
+        // This test courier records the shared encoder output at the same loopback peer.
+        runtime
+            .client
+            .post(format!("{}/completion", runtime.base_url))
+            .body(body.to_vec())
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
     server.join().unwrap()
 }
 
@@ -146,8 +156,12 @@ fn legacy_and_qualified_wires_match_pinned_originals() {
             ("verify", PipelineStage::Verify),
         ] {
             for (schema_name, output) in wire_formats() {
-                let (_, actual) =
-                    capture_native_framed_request(policy.clone(), stage.clone(), output);
+                let actual = capture_native_framed_request(
+                    policy.clone(),
+                    &framing_request(stage.clone(), output),
+                    8192,
+                    None,
+                );
                 let id = format!("{name}-{stage_name}-{schema_name}");
                 let expected: Vec<_> = fixtures["cases"][&id]
                     .as_array()
@@ -567,3 +581,6 @@ fn public_g1_preflight_reuses_the_native_wire_rows_and_capacity_boundary() {
     .unwrap_err();
     assert_eq!(bad.code, "MODEL_RESPONSE_INVALID");
 }
+
+#[path = "llama_cpp_c9_wire_tests.rs"]
+mod c9;
