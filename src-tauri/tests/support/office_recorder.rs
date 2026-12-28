@@ -289,3 +289,104 @@ fn failed_request_does_not_take_the_next_reply() {
     assert_eq!(metrics.len(), 1);
     assert_eq!(metrics[0]["request_ordinal"], 2);
 }
+
+fn check_last_slot(limit: usize, controlled: bool) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let inner = Probe::default();
+    let setting = limit.to_string();
+    let recorder = RecordingRuntime::new(&inner)
+        .with_generation_limit(office_generation_limit(Some(setting.as_ref())));
+    let token = CancellationToken::new();
+    let probe = ModelRequest {
+        stage: PipelineStage::Synthesize,
+        ..request(1)
+    };
+    recorder.preflight_request(&probe).unwrap();
+    assert!(recorder
+        .preflight_request(&ModelRequest {
+            user_prompt: "too large".into(),
+            ..probe
+        })
+        .is_err());
+    let bad = ModelRequest {
+        max_output_tokens: 0,
+        ..request(1)
+    };
+    recorder.generate(&bad).unwrap_err();
+    // A separately dispatched retry with the same ordinal spends another slot.
+    for i in 1..limit {
+        if i % 2 == 0 {
+            recorder.generate(&request(1)).unwrap();
+        } else {
+            recorder.generate_with_control(&request(1), &token).unwrap();
+        }
+    }
+    assert_eq!(inner.calls.lock().unwrap().len(), limit);
+    let last = catch_unwind(AssertUnwindSafe(|| {
+        if controlled {
+            recorder.generate_with_control(&request(1), &token)
+        } else {
+            recorder.generate(&request(1))
+        }
+    }));
+    assert_eq!(inner.calls.lock().unwrap().len(), limit, "excess dispatch");
+    let stop = last.expect_err("budget stops the test instead of returning a fallback");
+    assert_eq!(
+        stop.downcast_ref::<&str>(),
+        Some(&"office generation limit exhausted")
+    );
+    assert_eq!(recorder.requests().len(), limit);
+    assert_eq!(recorder.responses().len(), limit - 1);
+    assert_eq!(recorder.failures().len(), 1);
+}
+
+#[test]
+fn office_limits_stop_before_extra_generation() {
+    for limit in [48, 64, 8] {
+        for controlled in [false, true] {
+            check_last_slot(limit, controlled);
+        }
+    }
+}
+
+#[test]
+fn in_flight_generation_already_owns_the_last_slot() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let (entered, waiting) = sync_channel(1);
+    let (resume, release) = sync_channel(1);
+    let inner = Probe {
+        wait: Some((entered, Mutex::new(release))),
+        ..Probe::default()
+    };
+    let recorder = RecordingRuntime::new(&inner).with_generation_limit(1);
+    let token = CancellationToken::new();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| recorder.generate_with_control(&request(1), &token));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let extra = catch_unwind(AssertUnwindSafe(|| recorder.generate(&request(2))));
+        resume.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        assert_eq!(
+            inner.calls.lock().unwrap().len(),
+            1,
+            "second caller overran slot"
+        );
+        assert!(extra.is_err());
+        assert_eq!(recorder.requests(), [request(1)]);
+        assert_eq!(recorder.responses().len(), 1);
+    });
+}
+
+#[test]
+fn explicit_zero_never_falls_back_to_unlimited() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    assert_eq!(office_generation_limit(None), usize::MAX);
+    for raw in ["", "false", "-1", "18446744073709551616"] {
+        assert!(catch_unwind(|| office_generation_limit(Some(raw.as_ref()))).is_err());
+    }
+    let inner = Probe::default();
+    let limit = office_generation_limit(Some("0".as_ref()));
+    let recorder = RecordingRuntime::new(&inner).with_generation_limit(limit);
+    assert!(catch_unwind(AssertUnwindSafe(|| recorder.generate(&request(1)))).is_err());
+    assert!(inner.calls.lock().unwrap().is_empty());
+}
