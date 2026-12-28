@@ -988,6 +988,20 @@ mod relation_guard_tests {
     }
 
     #[test]
+    fn coordinated_rule_consequence_keeps_verbatim_quote() {
+        let item = evidence("Failure to pay requires Tenant to vacate, and Landlord may inspect.");
+        assert!(semantic_fidelity_supported(&item.exact_quote, &[&item]));
+    }
+
+    #[test]
+    fn coordinated_rule_consequence_rejects_changed_action() {
+        let item = evidence("Failure to pay requires Tenant to vacate, and Landlord may inspect.");
+        let claim = "Failure to pay requires Tenant to renovate, and Landlord may inspect.";
+        assert!(!stated_rule_consequences_supported(claim, &[&item]));
+        assert!(!semantic_fidelity_supported(claim, &[&item]));
+    }
+
+    #[test]
     fn coordinated_quotes_keep_supported_verdicts() {
         for quote in [
             "The pump ensures safety, and the motor is safe.",
@@ -4734,7 +4748,7 @@ fn rule_consequence(clause: &str) -> Option<RuleConsequence> {
 fn stated_rule_consequences_supported(claim: &str, evidence: &[&EvidenceItem]) -> bool {
     let sources = evidence
         .iter()
-        .flat_map(|item| semantic_clauses(&item.exact_quote))
+        .flat_map(|item| claim_propositions(&item.exact_quote))
         .filter_map(|clause| rule_consequence(&clause))
         .collect::<Vec<_>>();
     claim_propositions(claim)
