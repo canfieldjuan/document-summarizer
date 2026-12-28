@@ -385,19 +385,15 @@ impl LlamaCppRuntime {
             let _ = child.wait();
             return Err(error);
         }
-        let prompt_framing = match load_prompt_framing(
-            &client,
-            &base_url,
-            &api_token,
-            config.framing_policy.clone(),
-        ) {
-            Ok(prompt_framing) => prompt_framing,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-        };
+        let prompt_framing =
+            match load_prompt_framing(&client, &base_url, &api_token, config.framing_policy) {
+                Ok(prompt_framing) => prompt_framing,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            };
         let model_identity_guard = ModelIdentityGuard {
             path: config.model_path,
             file: model_file,

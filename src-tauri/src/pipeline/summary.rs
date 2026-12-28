@@ -6624,18 +6624,27 @@ mod tests {
         page_count: usize,
         characters_per_page: usize,
     ) -> (NormalizedDocument, ChunkedDocument) {
+        page_scope_fixture(page_count, |page_number| {
+            let prefix = format!("Page {page_number}: ");
+            let body_characters = characters_per_page.saturating_sub(prefix.len());
+            if body_characters == 0 {
+                prefix
+            } else {
+                format!("{prefix}{}.", "x".repeat(body_characters - 1))
+            }
+        })
+    }
+
+    fn page_scope_fixture(
+        page_count: usize,
+        page_text: impl Fn(u32) -> String,
+    ) -> (NormalizedDocument, ChunkedDocument) {
         let document_id = "sparse-page-scope-document".to_string();
         let pages = (0..page_count)
             .map(|index| {
                 let page_number = u32::try_from(index + 1).expect("page count should fit u32");
                 let block_id = format!("sparse-block-{page_number}");
-                let prefix = format!("Page {page_number}: ");
-                let body_characters = characters_per_page.saturating_sub(prefix.len());
-                let text = if body_characters == 0 {
-                    prefix
-                } else {
-                    format!("{prefix}{}.", "x".repeat(body_characters - 1))
-                };
+                let text = page_text(page_number);
                 let source = SourceSpan {
                     page_start: page_number,
                     page_end: page_number,
@@ -11575,6 +11584,26 @@ mod tests {
 
     #[test]
     fn page_balanced_sparse_catalog_keeps_pages_or_falls_back_before_generation() {
+        assert_page_balanced_catalog(sparse_page_scope_fixture(30, 500));
+    }
+
+    #[test]
+    fn general_writer_runs_on_a_long_document_at_32k_and_labels_legacy_fallback() {
+        let fixture = page_scope_fixture(30, |page| {
+            (1..=15)
+                .map(|section| {
+                    format!(
+                        "Section {page}.{section} requires the facilities manager to inspect the main entrance before the site opens each day."
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        assert_eq!(fixture.1.chunks[0].text.len(), 47_773);
+        assert_page_balanced_catalog(fixture);
+    }
+
+    fn assert_page_balanced_catalog((normalized, chunked): (NormalizedDocument, ChunkedDocument)) {
         struct CatalogRuntime(LowSynthesisContextRuntime);
         impl ModelRuntime for CatalogRuntime {
             fn generate(
@@ -11616,12 +11645,18 @@ mod tests {
             fn model_id(&self) -> &str {
                 self.0.model_id()
             }
-            fn context_tokens(&self, stage: PipelineStage) -> u32 {
-                self.0.context_tokens(stage)
+            fn context_tokens(&self, _stage: PipelineStage) -> u32 {
+                // Full presets use the same context for synthesis and verification.
+                self.0.synthesis_context_tokens
             }
         }
-        let (normalized, chunked) = sparse_page_scope_fixture(30, 500);
-        for context in [32_768, LEGACY_MODEL_CONTEXT_TOKENS] {
+        for (context, expected) in [
+            (32_768, SummaryPresentationMode::Coherent),
+            (
+                LEGACY_MODEL_CONTEXT_TOKENS,
+                SummaryPresentationMode::ClaimLedgerFallback,
+            ),
+        ] {
             let runtime = CatalogRuntime(
                 LowSynthesisContextRuntime::with_synthesis_context_tokens(context),
             );
@@ -11670,7 +11705,15 @@ mod tests {
                     .any(|warning| { warning.code == coherent::SOURCE_SELECTION_WARNING_CODE }),
                 selected
             );
+            assert_eq!(synthesized.presentation_mode, expected);
             if synthesized.presentation_mode == SummaryPresentationMode::Coherent {
+                assert!(runtime
+                    .0
+                    .schema_names
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|n| n == coherent::SCHEMA_NAME));
                 assert!(runtime.0.preflight_calls.load(Ordering::SeqCst) > 0);
                 assert!(
                     runtime
@@ -11680,6 +11723,10 @@ mod tests {
                         > 0
                 );
             } else {
+                assert!(synthesized
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.code == coherent::FALLBACK_WARNING_CODE));
                 assert!(!runtime
                     .0
                     .schema_names

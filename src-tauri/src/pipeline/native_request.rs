@@ -9,21 +9,22 @@ use std::io::Read;
 pub(super) const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const MAX_TOKENIZE_RESPONSE_BYTES: u64 = 512 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FramingPolicy {
     Legacy,
+    // Standalone Qwen3.5 closes thinking without shared-host delimiter metadata.
+    DirectClosed,
     // The fixed shared encoder uses this internally. Route admission owns transport access.
     Qualified(QualifiedFraming),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct QualifiedFraming {
     profile_identity: [u8; 32],
     thinking: ThinkingPolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Open thinking remains covered by the historical qualified fixtures.
 enum ThinkingPolicy {
     Enabled,
     Disabled,
@@ -31,13 +32,17 @@ enum ThinkingPolicy {
 
 impl FramingPolicy {
     pub(super) fn update_cache_key(&self, hasher: &mut Sha256) {
-        if let Self::Qualified(binding) = self {
-            hasher.update(b"\0qualified-native-framing-v1\0");
-            hasher.update(binding.profile_identity);
-            hasher.update([match binding.thinking {
-                ThinkingPolicy::Enabled => 0,
-                ThinkingPolicy::Disabled => 1,
-            }]);
+        match self {
+            Self::Legacy => {}
+            Self::DirectClosed => hasher.update([1]),
+            Self::Qualified(binding) => {
+                hasher.update(b"\0qualified-native-framing-v1\0");
+                hasher.update(binding.profile_identity);
+                hasher.update([match binding.thinking {
+                    ThinkingPolicy::Enabled => 0,
+                    ThinkingPolicy::Disabled => 1,
+                }]);
+            }
         }
     }
 
@@ -108,8 +113,12 @@ impl PromptFraming {
             Self::MESSAGE_END,
             Self::MESSAGE_DELIMITERS[0].delimiter
         );
-        if matches!(&policy, FramingPolicy::Qualified(binding) if binding.thinking == ThinkingPolicy::Disabled)
-        {
+        let thinking = match policy {
+            FramingPolicy::Legacy => ThinkingPolicy::Enabled,
+            FramingPolicy::DirectClosed => ThinkingPolicy::Disabled,
+            FramingPolicy::Qualified(binding) => binding.thinking,
+        };
+        if thinking == ThinkingPolicy::Disabled {
             assistant_prefix.push_str("<think>\n\n</think>\n\n");
         }
         let system_open = tokenize(&system_prefix, true)?;
@@ -195,7 +204,7 @@ impl PromptFraming {
             stop: [Self::MESSAGE_END],
             cache_prompt: matches!(route, CompletionRoute::Standalone),
             message_delimiters: match self.policy {
-                FramingPolicy::Legacy => None,
+                FramingPolicy::Legacy | FramingPolicy::DirectClosed => None,
                 FramingPolicy::Qualified(_) => Some(&Self::MESSAGE_DELIMITERS),
             },
             json_schema,

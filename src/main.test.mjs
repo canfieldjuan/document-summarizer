@@ -17,6 +17,7 @@ class Element {
   hidden = false; disabled = false; textContent = ""; value = "";
   children = []; dataset = {}; listeners = new Map();
   classList = { toggle() {} };
+  setAttribute(name, value) { this[name] = value; }
   addEventListener(name, fn) { this.listeners.set(name, fn); }
   append(...children) { this.children.push(...children); }
   prepend(...children) { this.children.unshift(...children); }
@@ -34,16 +35,20 @@ async function eventually(predicate, message) {
   assert.fail(message);
 }
 
-async function app() {
+async function app({ catalog, unavailable } = {}) {
   const nodes = new Map([...html.matchAll(/id="([^"]+)"/g)].map((m) => [m[1], new Element()]));
   const node = (id) => { assert.ok(nodes.has(id), `real DOM id ${id} exists`); return nodes.get(id); };
   node("summary-profile").value = "general";
-  const state = { ownerAlive: true, code: "DOCUMENT_STORE_UNAVAILABLE", calls: [], statuses: [] };
+  const state = { ownerAlive: true, code: "DOCUMENT_STORE_UNAVAILABLE", calls: [], catalog, statuses: unavailable ? [unavailable] : [] };
   const status = () => ({ providerName: "Public fixture", ready: state.ownerAlive,
     code: state.ownerAlive ? null : state.code, message: state.ownerAlive ? "Ready" : "Public store unavailable", recoverable: !state.ownerAlive });
   const invoke = async (command) => {
     state.calls.push(command);
-    if (command === "get_model_catalog") return { selectedSource: "gateway", selectedPresetId: "", presets: [], installedModels: [], gateway: { configured: true, platformSupported: true, baseUrl: "https://public-fixture.invalid" } };
+    if (command === "register_gguf_model" && state.registration) {
+      state.catalog = state.registration;
+      return state.catalog;
+    }
+    if (command === "get_model_catalog") return state.catalog ?? { selectedSource: "gateway", selectedPresetId: "", presets: [], installedModels: [], gateway: { configured: true, platformSupported: true, baseUrl: "https://public-fixture.invalid" } };
     if (command === "get_runtime_status") return state.statuses.length ? state.statuses.shift() : status();
     if (command === "get_connect_entitlement_status") throw { code: "PUBLIC_PROBE_UNUSED", message: "Connect not used" };
     if (command === "retry_document_store") { state.ownerAlive = true; return; }
@@ -57,8 +62,9 @@ async function app() {
     window: { addEventListener() {}, setInterval() {}, setTimeout },
   });
   script.runInContext(context);
-  await eventually(() => node("runtime-title").textContent.endsWith("ready") && state.calls.includes("list_recent_runs") && !node("history-refresh").disabled, "initial frontend ready");
-  assert.equal(node("runtime-retry").hidden, true);
+  const initial = unavailable ? "unavailable" : "ready";
+  await eventually(() => node("runtime-title").textContent.endsWith(initial) && state.calls.includes("list_recent_runs") && !node("history-refresh").disabled, "initial frontend status");
+  assert.equal(node("runtime-retry").hidden, !unavailable);
   return { state, node, context, statusCount: () => state.calls.filter((x) => x === "get_runtime_status").length };
 }
 
@@ -108,4 +114,51 @@ test("a failed runtime-status probe cannot recurse through the command-error own
   a.state.ownerAlive = false; a.node("history-refresh").click();
   await eventually(() => !a.node("runtime-retry").hidden && !a.node("history-refresh").disabled, "failed status still exposes Retry");
   assert.equal(a.statusCount(), 2, "one refresh, no recursive command retry");
+});
+
+test("a source-context fallback shows the warning and opens cited claims", async () => {
+  const { node, context } = await app();
+  const claim = { claimId: "c1", text: "Inspect the entrance.", citations: [{ label: "Page 1" }] };
+  context.renderClaims({ presentationMode: "claimLedgerFallback", claims: [claim] });
+  assert.equal(node("summary-fallback-note").hidden, false);
+  assert.match(html, /id="summary-fallback-note"[^>]*>\s*A coherent summary could not be produced/);
+  assert.equal(node("coherent-summary-section").hidden, true);
+  assert.equal(node("all-claims-disclosure").hidden, false);
+  assert.equal(node("all-claims-disclosure").open, true);
+  assert.equal(node("all-claims-count").textContent, "1");
+  assert.equal(node("summary-claims").children.length, 1);
+});
+
+test("missing 9B stays unavailable until registration and Check again", async () => {
+  const id = "full-qwen35-9b-q4km-v1";
+  const catalog = {
+    selectedSource: "direct", selectedPresetId: id, selectedPresetAvailable: false,
+    presets: [], installedModels: [], gateway: { configured: false, platformSupported: true },
+  };
+  const unavailable = {
+    providerName: "Local Qwen", ready: false, code: "MODEL_CONFIG_INVALID",
+    message: "Qwen 3.5 9B is unavailable. Use Add GGUF file to register the Q4_K_M GGUF.",
+  };
+  const { node, state, statusCount } = await app({ catalog, unavailable });
+  assert.equal(node("runtime-detail").textContent, unavailable.message);
+  assert.equal(node("select-btn").disabled, true);
+  state.registration = {
+    ...catalog, selectedPresetAvailable: true,
+    presets: [{
+      presetId: id, label: "Qwen 3.5 9B", mode: "full", analysisRuntimeKind: "llama_cpp_gguf",
+      analysisContextTokens: 32768, verificationContextTokens: 32768,
+    }],
+  };
+  node("register-gguf").click();
+  await eventually(() => state.calls.includes("register_gguf_model") && !node("register-gguf").disabled, "registered");
+  assert.equal(node("model-preset").value, id);
+  assert.equal(node("select-btn").disabled, true);
+  node("runtime-retry").click();
+  await eventually(() => !node("select-btn").disabled, "ready after checking the registered preset");
+  assert.equal(statusCount(), 2);
+  assert.match(node("runtime-detail").textContent, /^Qwen 3[.]5 9B /);
+  assert.equal(node("runtime-retry").hidden, true);
+  assert.equal(node("model-preset").value, id);
+  assert.equal(state.calls.includes("select_model_preset"), false);
+  assert.equal(state.calls.includes("select_inference_gateway"), false);
 });
