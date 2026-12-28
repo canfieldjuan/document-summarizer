@@ -166,6 +166,7 @@ impl RecordedCall {
 struct RecordingRuntime<'a> {
     inner: &'a dyn ModelRuntime,
     calls: Mutex<Vec<RecordedCall>>,
+    generation_limit: usize,
 }
 
 impl<'a> RecordingRuntime<'a> {
@@ -173,7 +174,13 @@ impl<'a> RecordingRuntime<'a> {
         Self {
             inner,
             calls: Mutex::new(Vec::new()),
+            generation_limit: usize::MAX,
         }
+    }
+
+    fn with_generation_limit(mut self, limit: usize) -> Self {
+        self.generation_limit = limit;
+        self
     }
 
     fn calls(&self) -> std::sync::MutexGuard<'_, Vec<RecordedCall>> {
@@ -215,6 +222,12 @@ impl<'a> RecordingRuntime<'a> {
         let index = {
             let mut calls = self.calls();
             let index = calls.len();
+            if index >= self.generation_limit {
+                // Stop this test even if the pipeline can recover from a model error.
+                // Release the lock first so pending calls can finish recording.
+                drop(calls);
+                panic!("office generation limit exhausted");
+            }
             calls.push(RecordedCall {
                 request: request.clone(),
                 result: None,
@@ -510,6 +523,14 @@ struct DeterministicReport {
     final_state: String,
     state_version: u32,
     event_count: usize,
+}
+
+fn office_generation_limit(value: Option<&std::ffi::OsStr>) -> usize {
+    value.map_or(usize::MAX, |raw| {
+        raw.to_str()
+            .and_then(|s| s.parse().ok())
+            .expect("DOC_SUM_OFFICE_GENERATION_LIMIT must be a nonnegative integer")
+    })
 }
 
 fn configured_paths(variable: &str) -> Vec<PathBuf> {
@@ -837,6 +858,7 @@ fn office_pdf_live_ollama_analysis_satisfies_evidence_contract() {
 #[test]
 #[ignore = "requires one external PDF in DOC_SUM_OFFICE_PDF and configured Ollama"]
 fn office_pdf_live_ollama_summary_has_exact_durable_evidence() {
+    let limit = office_generation_limit(env::var_os("DOC_SUM_OFFICE_GENERATION_LIMIT").as_deref());
     let started = std::time::Instant::now();
     let paths = configured_paths("DOC_SUM_OFFICE_PDF");
     assert_eq!(paths.len(), 1, "DOC_SUM_OFFICE_PDF must contain one path");
@@ -848,7 +870,7 @@ fn office_pdf_live_ollama_summary_has_exact_durable_evidence() {
     ollama
         .health()
         .expect("selected Ollama model should be available");
-    let runtime = RecordingRuntime::new(ollama.as_ref());
+    let runtime = RecordingRuntime::new(ollama.as_ref()).with_generation_limit(limit);
     let parser = PdfExtractParser::new();
     let normalizer = CanonicalNormalizer::new();
     let interpreter = DeterministicStructureInterpreter::new();
