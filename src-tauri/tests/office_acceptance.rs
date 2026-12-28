@@ -4,6 +4,7 @@ use document_summarizer_lib::pipeline::contracts::{
     ModelRuntime, ModelRuntimeFailure, NormalizedDocument, PipelineStage, PipelineState,
     SourceType, StructureNode,
 };
+use document_summarizer_lib::pipeline::control::ExecutionControl;
 use document_summarizer_lib::pipeline::db::{
     get_analyzed_document, get_chunked_document, get_citation_artifact, get_normalized_document,
     get_parsed_document, get_pipeline_run, get_structured_document, get_summary_artifact,
@@ -32,6 +33,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[path = "support/office_recorder.rs"]
+mod office_recorder;
 #[path = "support/store.rs"]
 mod store_fixture;
 use store_fixture::DatabaseFixture as TestDatabase;
@@ -149,67 +152,98 @@ fn coverage_gate_separates_synthesized_and_supported_evidence() {
     ));
 }
 
+struct RecordedCall {
+    request: ModelRequest,
+    result: Option<Result<ModelResponse, ModelRuntimeFailure>>,
+}
+
+impl RecordedCall {
+    fn response(&self) -> Option<&ModelResponse> {
+        self.result.as_ref()?.as_ref().ok()
+    }
+}
+
 struct RecordingRuntime<'a> {
     inner: &'a dyn ModelRuntime,
-    requests: Mutex<Vec<ModelRequest>>,
-    responses: Mutex<Vec<ModelResponse>>,
-    failures: Mutex<Vec<ModelRuntimeFailure>>,
+    calls: Mutex<Vec<RecordedCall>>,
 }
 
 impl<'a> RecordingRuntime<'a> {
     fn new(inner: &'a dyn ModelRuntime) -> Self {
         Self {
             inner,
-            requests: Mutex::new(Vec::new()),
-            responses: Mutex::new(Vec::new()),
-            failures: Mutex::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
         }
     }
 
-    fn requests(&self) -> Vec<ModelRequest> {
-        self.requests
+    fn calls(&self) -> std::sync::MutexGuard<'_, Vec<RecordedCall>> {
+        self.calls
             .lock()
             .expect("recording runtime lock should not be poisoned")
-            .clone()
+    }
+
+    fn requests(&self) -> Vec<ModelRequest> {
+        self.calls()
+            .iter()
+            .map(|call| call.request.clone())
+            .collect()
     }
 
     fn responses(&self) -> Vec<ModelResponse> {
-        self.responses
-            .lock()
-            .expect("recording runtime lock should not be poisoned")
-            .clone()
+        self.calls()
+            .iter()
+            .filter_map(RecordedCall::response)
+            .cloned()
+            .collect()
     }
 
     fn failures(&self) -> Vec<ModelRuntimeFailure> {
-        self.failures
-            .lock()
-            .expect("recording runtime lock should not be poisoned")
-            .clone()
+        self.calls()
+            .iter()
+            .filter_map(|call| call.result.as_ref()?.as_ref().err())
+            .cloned()
+            .collect()
+    }
+
+    fn record_generation(
+        &self,
+        request: &ModelRequest,
+        generate: impl FnOnce() -> Result<ModelResponse, ModelRuntimeFailure>,
+    ) -> Result<ModelResponse, ModelRuntimeFailure> {
+        // Reserve the request's position before delegation. Never hold the lock
+        // across inference or rely on success or completion order for pairing.
+        let index = {
+            let mut calls = self.calls();
+            let index = calls.len();
+            calls.push(RecordedCall {
+                request: request.clone(),
+                result: None,
+            });
+            index
+        };
+        let result = generate();
+        self.calls()[index].result = Some(result.clone());
+        result
     }
 }
 
 impl ModelRuntime for RecordingRuntime<'_> {
+    fn preflight_request(&self, request: &ModelRequest) -> Result<(), ModelRuntimeFailure> {
+        self.inner.preflight_request(request)
+    }
+
     fn generate(&self, request: &ModelRequest) -> Result<ModelResponse, ModelRuntimeFailure> {
-        self.requests
-            .lock()
-            .expect("recording runtime lock should not be poisoned")
-            .push(request.clone());
-        match self.inner.generate(request) {
-            Ok(response) => {
-                self.responses
-                    .lock()
-                    .expect("recording runtime lock should not be poisoned")
-                    .push(response.clone());
-                Ok(response)
-            }
-            Err(failure) => {
-                self.failures
-                    .lock()
-                    .expect("recording runtime lock should not be poisoned")
-                    .push(failure.clone());
-                Err(failure)
-            }
-        }
+        self.record_generation(request, || self.inner.generate(request))
+    }
+
+    fn generate_with_control(
+        &self,
+        request: &ModelRequest,
+        control: &dyn ExecutionControl,
+    ) -> Result<ModelResponse, ModelRuntimeFailure> {
+        self.record_generation(request, || {
+            self.inner.generate_with_control(request, control)
+        })
     }
 
     fn health(&self) -> Result<(), ModelRuntimeFailure> {
@@ -315,6 +349,14 @@ fn recorded_stage_totals(
     })
 }
 
+fn recorded_paraphrases(runtime: &RecordingRuntime<'_>) -> Vec<serde_json::Value> {
+    runtime
+        .calls()
+        .iter()
+        .filter_map(|call| paraphrase_metric(&call.request, call.response()?))
+        .collect()
+}
+
 fn print_recorded_responses(runtime: &RecordingRuntime<'_>) {
     let reveal_text = reveal_model_text();
     eprintln!("OFFICE_LIVE_MODEL_REQUESTS");
@@ -330,7 +372,10 @@ fn print_recorded_responses(runtime: &RecordingRuntime<'_>) {
         );
     }
     eprintln!("OFFICE_LIVE_MODEL_RESPONSES");
-    for (index, response) in runtime.responses().iter().enumerate() {
+    for (index, call) in runtime.calls().iter().enumerate() {
+        let Some(response) = call.response() else {
+            continue;
+        };
         if reveal_text {
             eprintln!("response[{index}]={}", response.text);
         } else {
@@ -342,7 +387,6 @@ fn print_recorded_responses(runtime: &RecordingRuntime<'_>) {
         }
     }
     let requests = runtime.requests();
-    let responses = runtime.responses();
     let (attempt_count, model_elapsed_milliseconds, completion_tokens) =
         recorded_attempt_totals(runtime);
     eprintln!(
@@ -364,11 +408,7 @@ fn print_recorded_responses(runtime: &RecordingRuntime<'_>) {
     );
     let paraphrase_requests = requests.iter().filter(|r| matches!(&r.output_format,
         ModelOutputFormat::JsonSchema { name, .. } if name.starts_with("document_quote_paraphrase_"))).collect::<Vec<_>>();
-    let paraphrases = requests
-        .iter()
-        .zip(&responses)
-        .filter_map(|(request, response)| paraphrase_metric(request, response))
-        .collect::<Vec<_>>();
+    let paraphrases = recorded_paraphrases(runtime);
     eprintln!(
         "OFFICE_LIVE_PARAPHRASE_METRICS {}",
         json!({
