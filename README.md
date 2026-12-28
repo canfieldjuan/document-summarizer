@@ -28,30 +28,31 @@ switching, and never asks the user to select the Gateway's private worker or
 model. Current Gateway selection is enabled on Unix hosts; Windows continues to
 use direct runtimes until owner/DACL validation lands.
 
-Existing installations stay on their selected direct runtime. Direct Ollama
-and qualified llama.cpp remain available as explicit migration fallbacks while
-gateway deployment and release acceptance are completed.
+The app keeps your saved inference source and direct model choice, including
+when you use the Gateway. Changing the default does not change existing runs.
 
-## Direct runtime fallback
+## Direct models
 
-The retained default is:
+A fresh Linux installation selects **Qwen 3.5 9B Q4_K_M** with a 32,768-token
+context for analysis, synthesis and verification. Choose **Add GGUF file** and
+select the existing GGUF, then choose **Check again** to refresh readiness.
+The qualified file has SHA-256
+`cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13`.
+Until it is registered, the app shows the model as unavailable. You can choose
+another source explicitly. The app never switches models on its own.
 
-```text
-Ollama endpoint: http://127.0.0.1:11434/
-Qualified preset: Qwen 3 30B-A3B
-Effective context: 8192 tokens per native /api/chat request
-```
+Direct GGUF execution currently runs on Linux. Other platforms keep the
+Qwen 3 30B-A3B Ollama default at 8,192 tokens per request on
+`http://127.0.0.1:11434/`. That preset and the Jack Qwen 3.8 27B Coder IQ2_M
+GGUF retain their 8,192-token contexts.
 
-An opt-in full preset is also qualified for the exact Jack Qwen 3.8 27B Coder
-GGUF used by this project. Choose **Add GGUF file** in the desktop model card and
-select that existing file. The app records its exact bytes and file identity; it
-does not scan model folders, copy weights, use LM Studio, or import the file into
-Ollama. On Linux it starts a private, authenticated llama.cpp child and sends
-the existing pipeline prompts through direct `/completion` requests with a
-pinned minimal Qwen template. The qualified `llama-server` and its llama/ggml
-libraries must be the exact tested bundle in one directory, available on
-`PATH` or through `DOC_SUM_LLAMA_SERVER_PATH`. Other GGUF or runtime hashes stay
-visible but disabled until separately qualified.
+For either GGUF, the app records the file's digest and identity without
+scanning folders, copying weights or importing them into Ollama. It starts a
+private, authenticated llama.cpp child and sends direct `/completion` requests.
+The qualified `llama-server` and its llama/ggml libraries must be the exact
+tested bundle in one directory, available on `PATH` or through
+`DOC_SUM_LLAMA_SERVER_PATH`. Other GGUF or runtime hashes stay visible but
+disabled until separately qualified.
 
 Ollama remains managed outside the application. The desktop app checks
 readiness, discovers Ollama models, combines them with explicit GGUF

@@ -11,6 +11,7 @@ use crate::pipeline::llama_cpp::{
     LlamaCppRuntime, QualifiedRuntimeFile,
 };
 use crate::pipeline::model::{InstalledModelDescriptor, OllamaRuntime, QwenTokenizerFamily};
+use crate::pipeline::native_request::FramingPolicy;
 use crate::pipeline::qwen_tokenizer::{
     tokenizer_version, QWEN35_TOKENIZER_VERSION, QWEN3_TOKENIZER_VERSION,
 };
@@ -27,6 +28,11 @@ use uuid::Uuid;
 
 const SETTINGS_VERSION: u32 = 3;
 pub const SETTINGS_FILE_NAME: &str = "model-settings-v1.json";
+// Direct GGUF execution currently requires Linux. Preserve the usable Ollama
+// default on platforms where the managed server cannot run.
+#[cfg(target_os = "linux")]
+const DEFAULT_PRESET_ID: &str = "full-qwen35-9b-q4km-v1";
+#[cfg(not(target_os = "linux"))]
 const DEFAULT_PRESET_ID: &str = "full-qwen3-30b-a3b-q4ks-v1";
 #[cfg(feature = "connect-proof-runtime")]
 const CONNECT_PROOF_PRESET_ID: &str = "connect-proof-local-fixture-v1";
@@ -65,6 +71,9 @@ struct QualifiedProfile {
     runtime_binary_digest: Option<&'static str>,
     runtime_libraries: &'static [QualifiedRuntimeFile],
     label: &'static str,
+    parameter_size: &'static str,
+    quantization_level: &'static str,
+    framing_policy: FramingPolicy,
 }
 
 // Qualifications are exact-digest evidence, not name-based capability guesses.
@@ -84,6 +93,9 @@ const QUALIFIED_PROFILES: &[QualifiedProfile] = &[
         runtime_binary_digest: None,
         runtime_libraries: &[],
         label: "Qwen 3 30B-A3B",
+        parameter_size: "30B-A3B",
+        quantization_level: "Q4_K_S",
+        framing_policy: FramingPolicy::Legacy,
     },
     QualifiedProfile {
         profile_id: "jack-qwen38-27b-iq2m-v1",
@@ -97,12 +109,33 @@ const QUALIFIED_PROFILES: &[QualifiedProfile] = &[
         hybrid_analysis: false,
         runtime_kind: ModelRuntimeKind::LlamaCppGguf,
         runtime_binary_digest: Some(QUALIFIED_LLAMA_SERVER_DIGEST),
-        runtime_libraries: JACK_LLAMA_CPP_LIBRARIES,
+        runtime_libraries: QUALIFIED_LLAMA_CPP_LIBRARIES,
         label: "Jack Qwen 3.8 27B Coder (12 GB)",
+        parameter_size: "27.3B",
+        quantization_level: "IQ2_M",
+        framing_policy: FramingPolicy::Legacy,
+    },
+    QualifiedProfile {
+        profile_id: "qwen35-9b-q4km-v1",
+        digest: "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13",
+        tokenizer_family: QwenTokenizerFamily::Qwen35,
+        tokenizer_version: QWEN35_TOKENIZER_VERSION,
+        safe_context_tokens: 32_768,
+        analysis: true,
+        verifier_rank: Some(80),
+        full: true,
+        hybrid_analysis: false,
+        runtime_kind: ModelRuntimeKind::LlamaCppGguf,
+        runtime_binary_digest: Some(QUALIFIED_LLAMA_SERVER_DIGEST),
+        runtime_libraries: QUALIFIED_LLAMA_CPP_LIBRARIES,
+        label: "Qwen 3.5 9B",
+        parameter_size: "9B",
+        quantization_level: "Q4_K_M",
+        framing_policy: FramingPolicy::DirectClosed,
     },
 ];
 
-const JACK_LLAMA_CPP_LIBRARIES: &[QualifiedRuntimeFile] = &[
+const QUALIFIED_LLAMA_CPP_LIBRARIES: &[QualifiedRuntimeFile] = &[
     QualifiedRuntimeFile {
         file_name: "libllama-server-impl.so",
         digest: "bd3e91a31fb3c61152043083f1e5008f9b7aef7bf5c168d6b3eca0019f634008",
@@ -637,8 +670,9 @@ fn registered_descriptors(
                     size_bytes: registration.size_bytes,
                     architecture: qualified.map(|_| "qwen35".to_string()),
                     tokenizer_family: qualified.map(|profile| profile.tokenizer_family),
-                    parameter_size: qualified.map(|_| "27.3B".to_string()),
-                    quantization_level: qualified.map(|_| "IQ2_M".to_string()),
+                    parameter_size: qualified.map(|profile| profile.parameter_size.to_string()),
+                    quantization_level: qualified
+                        .map(|profile| profile.quantization_level.to_string()),
                     maximum_context_tokens: qualified.map(|_| 262_144),
                     disabled_reason,
                 },
@@ -954,7 +988,10 @@ fn selected_direct_snapshot(
         .registered_ggufs
         .iter()
         .find(|registration| registration.digest == profile.digest)
-        .ok_or_else(|| config_failure("Selected GGUF registration is unavailable"))?;
+        .ok_or_else(|| config_failure(format!(
+            "{} is unavailable. Use Add GGUF file to register the {} GGUF or choose another inference source.",
+            profile.label, profile.quantization_level
+        )))?;
     let stage = ModelStageProfileSnapshot {
         runtime_kind: profile.runtime_kind,
         profile_id: profile.profile_id.to_string(),
@@ -1349,32 +1386,40 @@ fn stage_runtime(
                 .map(|profile| profile.digest)
                 .collect::<Vec<_>>();
             ollama.ensure_models_not_resident_by_digest(&admitted_ollama_digests)?;
-            let registration = settings
-                .registered_ggufs
-                .iter()
-                .find(|registration| registration.digest == snapshot.model_digest)
-                .ok_or_else(|| config_failure("Run GGUF registration is unavailable"))?;
-            let server_digest = profile
-                .runtime_binary_digest
-                .ok_or_else(|| config_failure("Qualified GGUF runtime identity is missing"))?;
-            Ok(StageRuntime::LlamaCpp(LlamaCppRuntime::shared(
-                GgufRuntimeConfig {
-                    model_path: registration.canonical_path.clone(),
-                    runtime_parent: runtime_parent.to_path_buf(),
-                    model_digest: snapshot.model_digest.clone(),
-                    expected_size_bytes: registration.size_bytes,
-                    expected_file_identity: registration.file_identity.clone(),
-                    expected_server_digest: server_digest.to_string(),
-                    expected_runtime_libraries: profile.runtime_libraries,
-                    context_tokens: snapshot.context_tokens,
-                    framing_policy: super::native_request::FramingPolicy::Legacy,
-                },
-            )?))
+            let config = gguf_runtime_config(snapshot, profile, settings, runtime_parent)?;
+            Ok(StageRuntime::LlamaCpp(LlamaCppRuntime::shared(config)?))
         }
         ModelRuntimeKind::InferenceGateway => Err(config_failure(
             "Gateway task profiles cannot be constructed by the direct runtime factory",
         )),
     }
+}
+
+fn gguf_runtime_config(
+    snapshot: &ModelStageProfileSnapshot,
+    profile: &QualifiedProfile,
+    settings: &ModelSettings,
+    runtime_parent: &Path,
+) -> Result<GgufRuntimeConfig, ModelRuntimeFailure> {
+    let registration = settings
+        .registered_ggufs
+        .iter()
+        .find(|registration| registration.digest == snapshot.model_digest)
+        .ok_or_else(|| config_failure("Run GGUF registration is unavailable"))?;
+    let server_digest = profile
+        .runtime_binary_digest
+        .ok_or_else(|| config_failure("Qualified GGUF runtime identity is missing"))?;
+    Ok(GgufRuntimeConfig {
+        model_path: registration.canonical_path.clone(),
+        runtime_parent: runtime_parent.to_path_buf(),
+        model_digest: snapshot.model_digest.clone(),
+        expected_size_bytes: registration.size_bytes,
+        expected_file_identity: registration.file_identity.clone(),
+        expected_server_digest: server_digest.to_string(),
+        expected_runtime_libraries: profile.runtime_libraries,
+        context_tokens: snapshot.context_tokens,
+        framing_policy: profile.framing_policy,
+    })
 }
 
 fn qualification_stage_profile(
@@ -1549,7 +1594,7 @@ mod tests {
         };
         ModelProfileSnapshot {
             version: 1,
-            preset_id: DEFAULT_PRESET_ID.to_string(),
+            preset_id: format!("full-{}", profile.profile_id),
             analysis: stage.clone(),
             verification: stage,
         }
@@ -1680,6 +1725,318 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fresh_settings_select_pinned_9b_for_both_stages() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = load_settings(&settings_path(directory.path())).unwrap();
+        assert_eq!(settings.selected_preset_id, "full-qwen35-9b-q4km-v1");
+        let profile = QUALIFIED_PROFILES
+            .iter()
+            .find(|profile| profile.profile_id == "qwen35-9b-q4km-v1")
+            .unwrap();
+        assert_eq!(
+            profile.digest,
+            "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13"
+        );
+        let installed = descriptor(
+            "renamed-9b.gguf",
+            profile.digest,
+            Some(QwenTokenizerFamily::Qwen35),
+            Some(262_144),
+        );
+        let catalog = catalog_from_descriptors(
+            settings,
+            vec![(installed, ModelRuntimeKind::LlamaCppGguf)],
+            QUALIFIED_PROFILES,
+            vec![],
+        )
+        .unwrap();
+        assert!(catalog.selected_preset_available);
+        assert_eq!(catalog.presets.len(), 1);
+        let preset = &catalog.presets[0];
+        assert_eq!(preset.analysis_context_tokens, 32_768);
+        assert_eq!(preset.verification_context_tokens, 32_768);
+        assert_eq!(preset.analysis_digest, profile.digest);
+        assert_eq!(preset.verification_digest, profile.digest);
+        assert_eq!(preset.analysis_runtime_kind, ModelRuntimeKind::LlamaCppGguf);
+        assert_eq!(
+            preset.verification_runtime_kind,
+            ModelRuntimeKind::LlamaCppGguf
+        );
+    }
+
+    #[test]
+    fn existing_selections_are_not_rewritten_to_the_new_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = settings_path(directory.path());
+        let baseline = "full-qwen3-30b-a3b-q4ks-v1";
+        for version in [1, 2, 3] {
+            for id in [
+                baseline,
+                "full-jack-qwen38-27b-iq2m-v1",
+                "missing-custom-preset",
+            ] {
+                let bytes = serde_json::to_vec(&serde_json::json!({
+                    "version":version,
+                    "selectedPresetId":id
+                }))
+                .unwrap();
+                fs::write(&path, &bytes).unwrap();
+                let loaded = load_settings(&path).unwrap();
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+                assert_eq!(loaded.selected_preset_id, id);
+                assert_eq!(loaded.selected_source, InferenceSource::Direct);
+                let saved = save_selected_preset(&path, id).unwrap();
+                assert_eq!(saved, loaded);
+                assert_eq!(load_settings(&path).unwrap(), loaded);
+            }
+        }
+    }
+
+    #[test]
+    fn saved_gateway_keeps_its_source_and_previous_direct_preset() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = settings_path(directory.path());
+        let baseline = "full-qwen3-30b-a3b-q4ks-v1";
+        let saved_gateway = serde_json::json!({
+            "version":3,
+            "selectedSource":"gateway",
+            "selectedPresetId":baseline,
+            "gateway":{
+                "baseUrl":"https://gateway.invalid",
+                "tokenFile":directory.path().join("fixture.token"),
+                "caFile":directory.path().join("fixture.pem")
+            }
+        });
+        let bytes = serde_json::to_vec(&saved_gateway).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let loaded = load_settings(&path).unwrap();
+        assert_eq!(loaded.selected_source, InferenceSource::Gateway);
+        assert_eq!(loaded.selected_preset_id, baseline);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let gateway = loaded.gateway.as_ref().unwrap();
+        assert_eq!(gateway.token_file, directory.path().join("fixture.token"));
+        assert_eq!(gateway.ca_file, directory.path().join("fixture.pem"));
+        persist_settings(&path, &loaded).unwrap();
+        assert_eq!(load_settings(&path).unwrap(), loaded);
+
+        let view = catalog_for(loaded, vec![], QUALIFIED_PROFILES).unwrap();
+        assert_eq!(view.selected_source, InferenceSource::Gateway);
+        assert!(view.gateway.configured);
+        assert_eq!(
+            view.gateway.base_url.as_deref(),
+            Some("https://gateway.invalid")
+        );
+        assert_eq!(view.selected_preset_id, baseline);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_9b_names_the_file_and_does_not_select_an_alternative() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = settings_path(directory.path());
+        let fresh = load_settings(&path).unwrap();
+        assert_eq!(fresh.selected_source, InferenceSource::Direct);
+        assert_eq!(fresh.selected_preset_id, "full-qwen35-9b-q4km-v1");
+        let alternative = descriptor(
+            "old:local",
+            QUALIFIED_PROFILES[0].digest,
+            Some(QwenTokenizerFamily::Qwen3),
+            Some(8192),
+        );
+        for models in [vec![], vec![alternative]] {
+            let catalog = catalog_for(fresh.clone(), models, QUALIFIED_PROFILES).unwrap();
+            assert_eq!(catalog.selected_preset_id, fresh.selected_preset_id);
+            assert_eq!(catalog.selected_source, InferenceSource::Direct);
+            if !catalog.installed_models.is_empty() {
+                assert_eq!(catalog.presets[0].preset_id, "full-qwen3-30b-a3b-q4ks-v1");
+            }
+            assert!(!catalog.selected_preset_available);
+        }
+        let failure = selected_direct_snapshot(&fresh).unwrap_err();
+        assert_eq!(failure.code, "MODEL_CONFIG_INVALID");
+        assert!(failure.request_attempts.is_empty());
+        let status = crate::pipeline::workspace::inference_runtime_status(
+            &path,
+            &directory.path().join("unused.db"),
+        );
+        assert!(!status.ready);
+        assert!(status.model_id.is_none());
+        assert_eq!(status.message, failure.message);
+        assert!(status.message.contains("Q4_K_M"));
+        assert!(status.message.contains("Qwen 3.5 9B"), "{}", status.message);
+        assert!(status.message.contains("Add GGUF file"));
+        assert!(!path.exists());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn fresh_settings_keep_ollama_where_direct_gguf_cannot_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = load_settings(&settings_path(directory.path())).unwrap();
+        assert_eq!(settings.selected_preset_id, "full-qwen3-30b-a3b-q4ks-v1");
+        assert_eq!(settings.selected_source, InferenceSource::Direct);
+    }
+
+    fn selected_9b() -> ModelSettings {
+        ModelSettings {
+            selected_preset_id: "full-qwen35-9b-q4km-v1".into(),
+            ..ModelSettings::default()
+        }
+    }
+
+    #[test]
+    fn qwen35_default_rejects_wrong_identity_without_falling_back() {
+        let profile = QUALIFIED_PROFILES
+            .iter()
+            .find(|p| p.profile_id == "qwen35-9b-q4km-v1")
+            .unwrap();
+        for (digest, family, context, runtime) in [
+            (
+                "wrong-digest",
+                QwenTokenizerFamily::Qwen35,
+                32_768,
+                ModelRuntimeKind::LlamaCppGguf,
+            ),
+            (
+                profile.digest,
+                QwenTokenizerFamily::Qwen3,
+                32_768,
+                ModelRuntimeKind::LlamaCppGguf,
+            ),
+            (
+                profile.digest,
+                QwenTokenizerFamily::Qwen35,
+                32_767,
+                ModelRuntimeKind::LlamaCppGguf,
+            ),
+            (
+                profile.digest,
+                QwenTokenizerFamily::Qwen35,
+                32_768,
+                ModelRuntimeKind::OllamaNative,
+            ),
+        ] {
+            let candidate = descriptor("Qwen3.5-9B.gguf", digest, Some(family), Some(context));
+            let catalog = catalog_from_descriptors(
+                selected_9b(),
+                vec![(candidate, runtime)],
+                QUALIFIED_PROFILES,
+                vec![],
+            )
+            .unwrap();
+            assert!(!catalog.selected_preset_available);
+            assert!(catalog.presets.is_empty());
+        }
+        assert!(selected_direct_snapshot(&selected_9b()).is_err());
+    }
+
+    #[test]
+    fn qwen35_context_admission_matches_the_stage_snapshot() {
+        let profile = QUALIFIED_PROFILES
+            .iter()
+            .find(|p| p.profile_id == "qwen35-9b-q4km-v1")
+            .unwrap();
+        for maximum in [
+            None,
+            Some(0),
+            Some(32_767),
+            Some(32_768),
+            Some(32_769),
+            Some(262_144),
+        ] {
+            let catalog = catalog_from_descriptors(
+                selected_9b(),
+                vec![(
+                    descriptor(
+                        "renamed.gguf",
+                        profile.digest,
+                        Some(QwenTokenizerFamily::Qwen35),
+                        maximum,
+                    ),
+                    ModelRuntimeKind::LlamaCppGguf,
+                )],
+                QUALIFIED_PROFILES,
+                vec![],
+            )
+            .unwrap();
+            let admitted = maximum.is_some_and(|tokens| tokens >= 32_768);
+            assert_eq!(catalog.selected_preset_available, admitted, "{maximum:?}");
+            if admitted {
+                let preset = &catalog.presets[0];
+                assert_eq!(preset.analysis_context_tokens, 32_768);
+                assert_eq!(preset.verification_context_tokens, 32_768);
+            } else {
+                assert!(catalog.presets.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn registered_9b_metadata_comes_from_its_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let model = directory.path().join("renamed.gguf");
+        fs::write(&model, b"fixture").unwrap();
+        let (canonical_path, size_bytes, _, file_identity) = inspect_regular_file(&model).unwrap();
+        let profile = QUALIFIED_PROFILES
+            .iter()
+            .find(|p| p.profile_id == "qwen35-9b-q4km-v1")
+            .unwrap();
+        let mut settings = selected_9b();
+        settings.registered_ggufs.push(RegisteredGguf {
+            canonical_path,
+            file_name: "renamed.gguf".into(),
+            digest: profile.digest.into(),
+            size_bytes,
+            file_identity,
+        });
+        let descriptors = registered_descriptors(&settings);
+        assert_eq!(descriptors[0].0.parameter_size.as_deref(), Some("9B"));
+        assert_eq!(
+            descriptors[0].0.quantization_level.as_deref(),
+            Some("Q4_K_M")
+        );
+        let snapshot = selected_direct_snapshot(&settings).unwrap().unwrap();
+        assert_eq!(snapshot.analysis, snapshot.verification);
+        assert_eq!(snapshot.analysis.model_digest, profile.digest);
+        assert_eq!(snapshot.analysis.context_tokens, 32_768);
+        assert_eq!(snapshot.verification.context_tokens, 32_768);
+
+        let analysis = admitted_snapshot_profile(&snapshot.analysis, false).unwrap();
+        let verification = admitted_snapshot_profile(&snapshot.verification, true).unwrap();
+        validate_admitted_snapshot_preset(&snapshot, analysis, verification).unwrap();
+        let config =
+            gguf_runtime_config(&snapshot.analysis, analysis, &settings, directory.path()).unwrap();
+        assert_eq!(config.context_tokens, 32_768);
+        assert_eq!(config.model_digest, profile.digest);
+        assert_eq!(config.expected_server_digest, QUALIFIED_LLAMA_SERVER_DIGEST);
+        assert_eq!(
+            config.expected_runtime_libraries,
+            QUALIFIED_LLAMA_CPP_LIBRARIES
+        );
+        assert_eq!(config.framing_policy, FramingPolicy::DirectClosed);
+
+        let unpinned = QualifiedProfile {
+            runtime_binary_digest: None,
+            ..*analysis
+        };
+        assert_eq!(
+            gguf_runtime_config(&snapshot.analysis, &unpinned, &settings, directory.path())
+                .unwrap_err()
+                .code,
+            "MODEL_CONFIG_INVALID"
+        );
+        settings.registered_ggufs[0].digest = QUALIFIED_PROFILES[1].digest.into();
+        assert!(selected_direct_snapshot(&settings).is_err());
+        assert_eq!(
+            gguf_runtime_config(&snapshot.analysis, analysis, &settings, directory.path())
+                .unwrap_err()
+                .code,
+            "MODEL_CONFIG_INVALID"
+        );
+    }
+
     #[test]
     fn exact_digest_and_context_admit_only_the_qualified_preset() {
         let settings = ModelSettings::default();
@@ -1736,7 +2093,10 @@ mod tests {
             Some(262_144),
         );
         let catalog = catalog_for(
-            ModelSettings::default(),
+            ModelSettings {
+                selected_preset_id: "full-qwen3-30b-a3b-q4ks-v1".into(),
+                ..ModelSettings::default()
+            },
             vec![later_alias, canonical_alias],
             QUALIFIED_PROFILES,
         )
@@ -1744,7 +2104,7 @@ mod tests {
 
         assert_eq!(catalog.installed_models.len(), 2);
         assert_eq!(catalog.presets.len(), 1);
-        assert_eq!(catalog.presets[0].preset_id, DEFAULT_PRESET_ID);
+        assert_eq!(catalog.presets[0].preset_id, "full-qwen3-30b-a3b-q4ks-v1");
         assert_eq!(catalog.presets[0].analysis_model, "a-baseline:latest");
         assert_eq!(catalog.presets[0].verification_model, "a-baseline:latest");
         assert!(catalog.selected_preset_available);
@@ -1955,6 +2315,15 @@ mod tests {
             ModelRuntimeKind::LlamaCppGguf
         );
         assert_eq!(snapshot.analysis.model_name, "jack.gguf");
+        let config = gguf_runtime_config(
+            &snapshot.analysis,
+            &profile,
+            &settings,
+            Path::new("fixture"),
+        )
+        .unwrap();
+        assert_eq!(config.context_tokens, 8_192);
+        assert_eq!(config.framing_policy, FramingPolicy::Legacy);
         assert_eq!(snapshot.analysis.model_digest, profile.digest);
         assert_eq!(snapshot.analysis, snapshot.verification);
 
@@ -1966,9 +2335,12 @@ mod tests {
             selected_direct_snapshot(&missing).unwrap_err().code,
             "MODEL_CONFIG_INVALID"
         );
-        assert!(selected_direct_snapshot(&ModelSettings::default())
-            .unwrap()
-            .is_none());
+        assert!(selected_direct_snapshot(&ModelSettings {
+            selected_preset_id: "full-qwen3-30b-a3b-q4ks-v1".into(),
+            ..ModelSettings::default()
+        })
+        .unwrap()
+        .is_none());
     }
 
     #[test]
@@ -2062,6 +2434,9 @@ mod tests {
             runtime_binary_digest: None,
             runtime_libraries: &[],
             label: "Ollama fixture",
+            parameter_size: "30B-A3B",
+            quantization_level: "Q4_K_S",
+            framing_policy: FramingPolicy::Legacy,
         };
         const DIRECT: QualifiedProfile = QualifiedProfile {
             profile_id: "same-digest-direct",
@@ -2170,6 +2545,9 @@ mod tests {
             runtime_binary_digest: None,
             runtime_libraries: &[],
             label: "Small analysis candidate",
+            parameter_size: "4B",
+            quantization_level: "Q4_K_M",
+            framing_policy: FramingPolicy::Legacy,
         };
         const PROFILES: &[QualifiedProfile] = &[QUALIFIED_PROFILES[0], SMALL];
         let baseline = descriptor(

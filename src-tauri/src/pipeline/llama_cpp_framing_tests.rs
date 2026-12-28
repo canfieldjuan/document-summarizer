@@ -157,7 +157,7 @@ fn legacy_and_qualified_wires_match_pinned_originals() {
         ] {
             for (schema_name, output) in wire_formats() {
                 let actual = capture_native_framed_request(
-                    policy.clone(),
+                    policy,
                     &framing_request(stage.clone(), output),
                     8192,
                     None,
@@ -178,6 +178,53 @@ fn legacy_and_qualified_wires_match_pinned_originals() {
         }
     }
     assert_eq!(cases, 18);
+}
+
+// Direct Qwen3.5 uses the closed control fragments, but the standalone completion
+// format. Completion hashes were recorded with d3b2f05 and the same byte tokenizer.
+#[test]
+fn direct_closed_wires_match_the_9b_reference() {
+    use sha2::{Digest, Sha256};
+    let fixtures: Value =
+        serde_json::from_str(include_str!("native_request_fixtures.json")).unwrap();
+    for (stage_name, stage) in [
+        ("analyze", PipelineStage::Analyze),
+        ("synthesize", PipelineStage::Synthesize),
+        ("verify", PipelineStage::Verify),
+    ] {
+        for (schema_name, output) in wire_formats() {
+            let actual = capture_native_framed_request(
+                FramingPolicy::DirectClosed,
+                &framing_request(stage.clone(), output),
+                32_768,
+                None,
+            );
+            let suffix = format!("{stage_name}-{schema_name}");
+            let control = &fixtures["cases"][format!("qualified_closed-{suffix}")];
+            let completion = match schema_name {
+                "text" => "a5e6e16dfa4967723120ceb79707f872a09f4e871829b51c6868edf108dd0324",
+                "non_c9" => "83d525a4a9e2087742004cc1f0de3c4e1242b0e5e47b624b3de10c298c94ac5a",
+                _ => panic!("missing original 9B capture"),
+            };
+            assert_eq!(actual.len(), 6);
+            for (index, bytes) in actual.iter().enumerate() {
+                if index < 5 {
+                    assert_eq!(
+                        bytes,
+                        control[index].as_str().unwrap().as_bytes(),
+                        "{suffix}/{index}"
+                    );
+                } else {
+                    assert_eq!(
+                        format!("{:x}", Sha256::digest(bytes)),
+                        completion,
+                        "{suffix}"
+                    );
+                }
+                save_capture(&format!("direct_closed-{suffix}/{index}.json.raw"), bytes);
+            }
+        }
+    }
 }
 
 // Expected regular bytes come from the original standalone capture plus the one
@@ -291,12 +338,13 @@ fn raw_content_and_legacy_final_trim_are_distinct() {
 fn framing_rejects_each_empty_control_fragment_and_preserves_tokenizer_failure() {
     for policy in [
         FramingPolicy::Legacy,
+        FramingPolicy::DirectClosed,
         FramingPolicy::qualified_fixture([0x51; 32], false),
         FramingPolicy::qualified_fixture([0x51; 32], true),
     ] {
         for empty in 0..3 {
             let mut index = 0;
-            let result = PromptFraming::load(policy.clone(), |_, special| {
+            let result = PromptFraming::load(policy, |_, special| {
                 assert!(special);
                 let tokens = if index == empty { vec![] } else { vec![index] };
                 index += 1;
@@ -495,6 +543,11 @@ fn cache_identity_preserves_legacy_and_separates_qualified_bindings() {
     let legacy = runtime_cache_key(&config).unwrap();
     assert_eq!(legacy, fixtures["cache_key"].as_str().unwrap());
     let mut keys = std::collections::HashSet::from([legacy]);
+    let closed = GgufRuntimeConfig {
+        framing_policy: FramingPolicy::DirectClosed,
+        ..config.clone()
+    };
+    assert!(keys.insert(runtime_cache_key(&closed).unwrap()));
     for profile in [[0x51; 32], [0x52; 32]] {
         for disabled in [false, true] {
             let config = GgufRuntimeConfig {
