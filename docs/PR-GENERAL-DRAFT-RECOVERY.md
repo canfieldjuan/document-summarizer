@@ -39,26 +39,32 @@ and uniqueness rules, window and framing checks. A malformed reply, invalid
 sibling or over-budget field cannot become valid by dropping or shortening it.
 Preserve existing handling of mixed windows and framing.
 
-### A. Keep the first exact copy
+### A. Keep the first copy of each final paragraph
 
-In `summary/coherent.rs`, at the General response boundary shared by
-`parse_response_with_limits` and `trim::recover`, compare the decoded
-`text` and the original ordered `source_ids` array within each response.
-Keep the first occurrence of each valid pair in encounter order. Drop later
-identical copies, including nonadjacent ones. Do this once before sorting IDs,
-adding framing, shortening text or assigning claim IDs. Each copy must pass
-the same original metadata checks. A repeated ID inside one array is invalid.
+Use the pair already compared by `parse_response_with_limits` in
+`summary/coherent.rs:6899–6919` as the sole definition of a repeat within a
+response. The pair is **exact rendered text and evidence IDs sorted by source
+catalog position**. This includes application framing and any safe shortening
+from section B. Apply the same rule on ordinary parsing and when
+`trim::recover` reparses the surviving paragraphs.
 
-For example, two copies of “The gate opens at noon.” with `[s1, s2]` yield
-one paragraph. A wording, whitespace, case, source or source-order difference
-makes a distinct input. Do not fold, paraphrase, merge citations or deduplicate
-across responses. Keep the existing final signature check for collisions that
-arise only after sorting, framing or trimming. Reversed IDs that sort to the
-same evidence, or different tails that yield the same cited prefix, still
-fail that check. This protects against silently collapsing distinct inputs.
+Every copy must pass the original shape, length, source, window and framing
+checks first. A repeated ID inside one source array is still invalid.
+For General, keep the first occurrence of each final pair in encounter order
+and skip later matches, even nonadjacent ones, before assigning claim IDs.
+Story and Contract still reject a duplicate. Different final text or a
+different evidence set always remains distinct. Do not compare raw copies
+separately, fold case or whitespace, merge citations or compare across replies.
 
-Use the same retained sequence for parsing, sibling preservation, evidence,
-claim IDs and coverage. For complete prose, continue through ordinary validation
+For example, “The gate opens at noon.” with `[s1, s2]` and the same text with
+`[s2, s1]` resolve to one paragraph. Two different unfinished tails can also
+leave that same cited sentence after trimming. Both cases preserve the first
+copy and every distinct sibling. Comparing the inputs before recovery would
+miss these repeats and leave the final parser rejecting the entire draft.
+
+Use the same retained sequence for sibling preservation, evidence, claim IDs
+and coverage, including when a repair collects valid siblings one at a time.
+For drafts that need no trimming, continue through ordinary validation
 and `GeneralCoverage::feedback` (`summary/coherent.rs:3896–3930,4406–4495`).
 A sufficient, otherwise valid draft needs no correction. An undercovered one
 can use only the existing shared validation allowance of at most one General
@@ -88,15 +94,22 @@ text requirement for every retained unit.
   “The gate opens at noon. Visitors must br” can retain the first sentence.
   “The gate opens at noon. Unless the road” loses the entire unit because
   the tail may qualify the statement. Withhold a unit with no safe sentence.
-- Keep complete siblings unchanged and in order. Reparse survivors. Preserve
-  the existing trimmed and withheld warnings. Bind each trim warning to the
-  **final** claim ID after removal, including when a repeat precedes the trim.
+- Keep complete siblings unchanged and in order. Reparse the survivors and
+  resolve final repeats under A. Preserve the existing withholding warnings.
   If nothing survives, take the existing disclosed fallback or fail closed.
-- When both defects occur, remove only original exact repeats first, then
-  follow deterministic trim. Preserve the no-rewrite path and prior draft and
-  sibling protections in `summary/coherent.rs:4069–4124`. A clipped correction
-  cannot replace a valid coverage draft. No generation to repair clipping,
-  including after a window or framing correction.
+- Carry each surviving paragraph's trim status through that decision. Bind
+  warnings to final claim IDs using the **kept copy**. Positions recorded
+  before duplicate removal (`summary/coherent/trim.rs:105–129`) can shift or
+  disappear. A trimmed first copy keeps exactly one warning and its per-source
+  checks even if a later copy is complete. A complete first copy inherits
+  neither from a discarded trimmed copy. Other claims keep their own status.
+- Preserve prior draft and sibling protections in
+  `summary/coherent.rs:4069–4124`. A clipped correction cannot replace a valid
+  coverage draft. A repeat-only draft can use the coverage correction in A.
+  Once deterministic trim handles a response, no further synthesis is allowed,
+  even if a complete copy wins or the response followed a window or framing
+  correction. If verified coverage falls short, use the disclosed verified
+  claim list when adequate, otherwise fail closed.
 
 ### Verification and delivery stay authoritative
 
@@ -124,8 +137,9 @@ or length experiment is a separate decision. This PR authorizes no live run.
    `summary.rs`. Show the current duplicate rejection and the mixed-length
    failure in B before the fix. Also isolate a lone under-limit cut with a
    safe prefix so discovery cannot depend on an exact-limit sibling.
-2. **Repeat cases.** Assert first-copy order, all-identical and interleaved
-   repeats, distinct text or sources, reversed IDs and post-trim collisions.
+2. **Repeat cases.** Assert first-copy order for all-identical and interleaved
+   repeats. Reversing source order keeps one copy. Different rendered text
+   or different evidence keeps both. Story and Contract still reject repeats.
    Check the raw count at and above the limit even if every unit repeats.
    Exercise adequate and inadequate coverage, accepted, invalid and still
    deficient corrections, budget refusal and loss of coverage after Verify.
@@ -135,16 +149,24 @@ or length experiment is a separate decision. This PR authorizes no live run.
    recovery just below, at and above reduced and full bounds through the
    production caller in `coherent.rs`. Cover multibyte text, trailing and
    leading spaces, empty and blank fields, short fragments, abbreviations,
-   decimals, qualifying tails, no survivors and complete siblings. Test both
-   orders of repeats and cuts, warning-to-claim identity, shared sources,
-   rejected or uncertain contributions and zero extra synthesis for trimming.
-4. **Isolation.** Probe malformed JSON, missing or extra fields, duplicate,
+   decimals, qualifying tails, no survivors and complete siblings. Test shared
+   sources, rejected or uncertain contributions and no synthesis after trim.
+4. **Combined failures.** Cut the same paragraph at 1200 and 1197 characters
+   with different tails but the same safe prefix and evidence. Require one
+   retained copy, one trim warning and one contribution check per source.
+   Pair a trimmed copy with a complete match in both orders. Expect the warning
+   and extra checks only when the trimmed copy comes first. Test a duplicate
+   before a distinct trimmed sibling and a duplicate in the last position.
+   Assert final claim IDs, no shifted or stray warnings, and verified fallback
+   without a correction when coverage falls short.
+5. **Isolation.** Probe malformed JSON, missing or extra fields, duplicate,
    foreign and unoffered IDs even on discarded units, mixed windows and
-   framing, corrections that lose siblings, and unchanged Story and Contract
-   behavior. Exercise both catalog shapes. Run focused Rust regressions,
+   framing and corrections that lose siblings. Include repeated valid siblings
+   in window and framing repairs. Each distinct valid pair must survive once
+   in order. Exercise both catalog shapes. Run focused Rust regressions,
    adjacent coverage and verification tests, formatting, strict Clippy and
    bounded neutralizing mutations for each changed guard.
-5. **Private offline replay.** Reuse the R2 fixture on the base and candidate.
+6. **Private offline replay.** Reuse the R2 fixture on the base and candidate.
    Reproduce the saved fallback on the base. Compare the candidate's requests
    with the control through synthesis, including prompts, schema, sources,
    seed, ordinal and budget under identical replay inputs. Treat the frozen
