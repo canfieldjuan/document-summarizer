@@ -911,6 +911,25 @@ mod relation_guard_tests {
     }
 
     #[test]
+    fn coordinated_quotes_keep_supported_verdicts() {
+        for quote in [
+            "The pump ensures safety, and the motor is safe.",
+            "The insurance guarantees payment, and the owner may cancel the policy.",
+            "The vendor guarantees delivery within 10 days, and shipping is free.",
+            "The pump ensures safety, but the motor is noisy.",
+        ] {
+            let item = evidence(quote);
+            assert!(semantic_fidelity_supported(quote, &[&item]), "{quote}");
+        }
+
+        let item = evidence("The pump ensures safety, and the motor is safe.");
+        assert!(!semantic_fidelity_supported(
+            "The pump ensures speed.",
+            &[&item]
+        ));
+    }
+
+    #[test]
     fn relation_boundaries_preserve_polarity_and_do_not_join_evidence() {
         let valve = evidence("Closing the valve stops water flow.");
         let mut other = evidence("Opening the valve ensures that alarms sound.");
@@ -2468,14 +2487,10 @@ fn broader_enumeration_supported(claim: &str, evidence: &[&EvidenceItem]) -> boo
                     }))
         })
     };
-    if kinship_relative(claim)
-        && !evidence
+    !kinship_relative(claim)
+        || evidence
             .iter()
             .any(|item| kinship_relative(&item.exact_quote))
-    {
-        return false;
-    }
-    true
 }
 
 fn endpoint_word(word: &str) -> Option<String> {
@@ -3470,7 +3485,7 @@ fn evaluation_subject_components(subject: &[String]) -> Vec<&[String]> {
 fn evaluative_conclusions_supported(claim: &str, evidence: &[&EvidenceItem]) -> bool {
     let source_clauses = evidence
         .iter()
-        .flat_map(|item| semantic_clauses(&item.exact_quote))
+        .flat_map(|item| claim_propositions(&item.exact_quote))
         .collect::<Vec<_>>();
     // Explicit rationale is a causal relation even when its consequence is
     // nominal. Pair by the owned consequence before comparing causes; unknown

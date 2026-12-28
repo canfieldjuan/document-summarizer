@@ -804,6 +804,55 @@ pub(crate) fn verify_synthesized_document_controlled_with_delivery(
     Ok(verified)
 }
 
+// Completion applies today's support policy to a saved checkpoint. Opening
+// history validates the sealed artifacts without reassessing the verdicts.
+fn validate_saved_support_for_completion(
+    verified: &VerifiedDocument,
+    synthesized: &SynthesizedDocument,
+    analyzed: &AnalyzedDocument,
+) -> Result<(), PipelineFailure> {
+    fn recheck(
+        claims: &[CitedClaim],
+        evidence: &[EvidenceItem],
+        saved: &[ClaimVerification],
+    ) -> Result<(), PipelineFailure> {
+        let mut checked = saved.to_vec();
+        coherent::apply_semantic_fidelity_guards(claims, evidence, &mut checked)?;
+        if checked != saved {
+            return Err(stage_failure(
+                PipelineStage::Verify,
+                "INVALID_VERIFIED_DOCUMENT",
+                "Saved Supported verdict contradicts the source-owned semantic fidelity policy",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    match verified.presentation_mode {
+        SummaryPresentationMode::LegacyClaimList
+        | SummaryPresentationMode::StructuredExtraction => return Ok(()),
+        SummaryPresentationMode::ClaimLedgerFallback => {
+            let evidence = analyzed
+                .chunks
+                .iter()
+                .flat_map(|chunk| chunk.evidence.iter().cloned())
+                .collect::<Vec<_>>();
+            recheck(
+                &synthesized.claims,
+                &evidence,
+                &verified.claim_verifications,
+            )?;
+        }
+        SummaryPresentationMode::Coherent => {}
+    }
+    recheck(
+        &synthesized.summary_claims,
+        &synthesized.synthesis_evidence,
+        &verified.summary_claim_verifications,
+    )
+}
+
 pub fn complete_verified_document(
     conn: &mut Connection,
     run_id: &str,
@@ -860,7 +909,10 @@ pub(crate) fn complete_verified_document_with_delivery(
         &persisted_analysis,
         &chunked,
         &normalized,
-    ) {
+    )
+    .and_then(|()| {
+        validate_saved_support_for_completion(&verified, &persisted_synthesis, &persisted_analysis)
+    }) {
         return Err(persist_final_failure(
             conn,
             run_id,
@@ -4667,40 +4719,6 @@ fn validate_coherent_verified_document(
                 verification.claim_id == claim.claim_id
                     && verification.evidence_ids == claim.evidence_ids
             });
-    if ledger_coverage_valid && summary_coverage_valid {
-        // Mirror the fresh Verify/delivery owners: coherent ledgers are not
-        // presented, while a delivered fallback ledger must pass the guard.
-        // Check copies only; sealed historical verdicts are never rewritten.
-        let mut checked_ledger = verified.claim_verifications.clone();
-        if verified.presentation_mode == SummaryPresentationMode::ClaimLedgerFallback {
-            let evidence = analyzed
-                .chunks
-                .iter()
-                .flat_map(|chunk| chunk.evidence.iter().cloned())
-                .collect::<Vec<_>>();
-            coherent::apply_semantic_fidelity_guards(
-                &synthesized.claims,
-                &evidence,
-                &mut checked_ledger,
-            )?;
-        }
-        let mut checked_summary = verified.summary_claim_verifications.clone();
-        coherent::apply_semantic_fidelity_guards(
-            &synthesized.summary_claims,
-            &synthesized.synthesis_evidence,
-            &mut checked_summary,
-        )?;
-        if checked_ledger != verified.claim_verifications
-            || checked_summary != verified.summary_claim_verifications
-        {
-            return Err(stage_failure(
-                PipelineStage::Verify,
-                "INVALID_VERIFIED_DOCUMENT",
-                "Saved Supported verdict contradicts the source-owned semantic fidelity policy",
-                false,
-            ));
-        }
-    }
     let supported_claims = synthesized
         .claims
         .iter()
@@ -13043,87 +13061,87 @@ mod tests {
         assert!(!persisted.summary.summary_claims.is_empty());
     }
 
-    #[test]
-    fn saved_relation_support_is_checked_before_completion_without_generation() {
-        for (coherent_mode, stale_support) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
-            let database = TestDatabase::new();
-            let (mut conn, run_id) = chunked_run_with_profile(&database, SummaryProfile::Story);
-            let normalized = get_normalized_document(&conn, &run_id).unwrap().unwrap();
-            let chunked = get_chunked_document(&conn, &run_id).unwrap().unwrap();
-            let runtime = FakeRuntime::healthy();
-            let blocks = validate_normalized_chunk_boundary(&normalized, &chunked).unwrap();
-            let mut analyzed = AnalyzedDocument {
-                document_id: chunked.document_id.clone(),
-                analysis_version: LEGACY_ANALYSIS_VERSION.into(),
-                runtime_id: runtime.runtime_id().into(),
-                model_id: runtime.model_id().into(),
-                chunks: chunked
-                    .chunks
-                    .iter()
-                    .map(|chunk| {
-                        let catalog = build_versioned_analysis_quote_catalog_for_blocks(
+    fn saved_relation_checkpoint(
+        database: &TestDatabase,
+        mode: &SummaryPresentationMode,
+        stale_mode: Option<&SummaryPresentationMode>,
+    ) -> (String, VerifiedDocument, AnalyzedDocument) {
+        let (mut conn, run_id) = chunked_run_with_profile(database, SummaryProfile::Story);
+        let normalized = get_normalized_document(&conn, &run_id).unwrap().unwrap();
+        let chunked = get_chunked_document(&conn, &run_id).unwrap().unwrap();
+        let runtime = FakeRuntime::healthy();
+        let blocks = validate_normalized_chunk_boundary(&normalized, &chunked).unwrap();
+        let mut analyzed = AnalyzedDocument {
+            document_id: chunked.document_id.clone(),
+            analysis_version: LEGACY_ANALYSIS_VERSION.into(),
+            runtime_id: runtime.runtime_id().into(),
+            model_id: runtime.model_id().into(),
+            chunks: chunked
+                .chunks
+                .iter()
+                .map(|chunk| {
+                    let catalog = build_versioned_analysis_quote_catalog_for_blocks(
+                        LEGACY_ANALYSIS_VERSION,
+                        chunk,
+                        &blocks,
+                        &chunk.block_ids,
+                    )
+                    .unwrap();
+                    let candidate = &catalog.candidates[0];
+                    let text = candidate.exact_quote.clone();
+                    let item = EvidenceItem {
+                        evidence_id: deterministic_evidence_id(
+                            &chunked.document_id,
                             LEGACY_ANALYSIS_VERSION,
-                            chunk,
-                            &blocks,
-                            &chunk.block_ids,
-                        )
-                        .unwrap();
-                        let candidate = &catalog.candidates[0];
-                        let text = candidate.exact_quote.clone();
-                        let item = EvidenceItem {
-                            evidence_id: deterministic_evidence_id(
-                                &chunked.document_id,
-                                LEGACY_ANALYSIS_VERSION,
-                                &chunk.chunk_id,
-                                0,
-                                &candidate.block_id,
-                                &text,
-                                &text,
-                            ),
-                            chunk_id: chunk.chunk_id.clone(),
-                            block_id: candidate.block_id.clone(),
-                            claim_text: text.clone(),
-                            exact_quote: text.clone(),
-                            source_span: blocks[candidate.block_id.as_str()].source.clone(),
-                        };
-                        ChunkAnalysis {
-                            chunk_id: chunk.chunk_id.clone(),
-                            summary_text: text,
-                            evidence: vec![item],
-                            source_spans: chunk.source_spans.clone(),
-                        }
-                    })
-                    .collect(),
-                omissions: Vec::new(),
-                inspected_pages: Vec::new(),
-                warnings: Vec::new(),
-            };
-            if stale_support && !coherent_mode {
-                let item = &mut analyzed.chunks[0].evidence[0];
-                item.claim_text = "The inventory guarantees payment approval.".into();
-                item.evidence_id = deterministic_evidence_id(
-                    &analyzed.document_id,
-                    LEGACY_ANALYSIS_VERSION,
-                    &item.chunk_id,
-                    0,
-                    &item.block_id,
-                    &item.claim_text,
-                    &item.exact_quote,
-                );
-                analyzed.chunks[0].summary_text = item.claim_text.clone();
-            }
+                            &chunk.chunk_id,
+                            0,
+                            &candidate.block_id,
+                            &text,
+                            &text,
+                        ),
+                        chunk_id: chunk.chunk_id.clone(),
+                        block_id: candidate.block_id.clone(),
+                        claim_text: text.clone(),
+                        exact_quote: text.clone(),
+                        source_span: blocks[candidate.block_id.as_str()].source.clone(),
+                    };
+                    ChunkAnalysis {
+                        chunk_id: chunk.chunk_id.clone(),
+                        summary_text: text,
+                        evidence: vec![item],
+                        source_spans: chunk.source_spans.clone(),
+                    }
+                })
+                .collect(),
+            omissions: Vec::new(),
+            inspected_pages: Vec::new(),
+            warnings: Vec::new(),
+        };
+        if stale_mode == Some(&SummaryPresentationMode::ClaimLedgerFallback) {
+            let item = &mut analyzed.chunks[0].evidence[0];
+            item.claim_text = "The inventory guarantees payment approval.".into();
+            item.evidence_id = deterministic_evidence_id(
+                &analyzed.document_id,
+                LEGACY_ANALYSIS_VERSION,
+                &item.chunk_id,
+                0,
+                &item.block_id,
+                &item.claim_text,
+                &item.exact_quote,
+            );
+            analyzed.chunks[0].summary_text = item.claim_text.clone();
+        }
+        let synthesized = if mode == &SummaryPresentationMode::Coherent {
+            coherent::saved_relation_prose_fixture(
+                &analyzed,
+                &chunked,
+                &normalized,
+                (stale_mode == Some(&SummaryPresentationMode::Coherent))
+                    .then_some("The inventory guarantees payment approval."),
+            )
+        } else {
             let claims = direct::source_ordered_claims(&analyzed).unwrap();
-            let synthesized = if coherent_mode {
-                coherent::saved_relation_prose_fixture(
-                    &analyzed,
-                    &chunked,
-                    &normalized,
-                    stale_support.then_some("The inventory guarantees payment approval."),
-                )
-            } else {
-                SynthesizedDocument {
+            SynthesizedDocument {
                 contract_extraction: None,
                 document_id: analyzed.document_id.clone(),
                 synthesis_version: SYNTHESIS_VERSION.into(),
@@ -13141,72 +13159,87 @@ mod tests {
                     stage: Some(PipelineStage::Synthesize),
                 }],
             }
-            };
-            validate_synthesized_document_without_runtime(
-                &synthesized,
-                &analyzed,
-                &chunked,
-                &normalized,
-            )
-            .unwrap();
-            let checks = synthesized
-                .claims
-                .iter()
-                .map(|c| ClaimVerification {
-                    claim_id: c.claim_id.clone(),
-                    evidence_ids: c.evidence_ids.clone(),
-                    verdict: ClaimVerdict::Supported,
-                })
-                .collect::<Vec<_>>();
-            let summary_checks = synthesized
-                .summary_claims
-                .iter()
-                .map(|c| ClaimVerification {
-                    claim_id: c.claim_id.clone(),
-                    evidence_ids: c.evidence_ids.clone(),
-                    verdict: ClaimVerdict::Supported,
-                })
-                .collect::<Vec<_>>();
-            let all_checks = checks
-                .iter()
-                .chain(&summary_checks)
-                .cloned()
-                .collect::<Vec<_>>();
-            let verified = VerifiedDocument {
-                contract_extraction: None,
-                document_id: synthesized.document_id.clone(),
-                verification_version: VERIFICATION_VERSION.into(),
-                synthesis_attempt_ordinal: 0,
-                runtime_id: runtime.runtime_id().into(),
-                model_id: runtime.model_id().into(),
-                presentation_mode: synthesized.presentation_mode.clone(),
-                summary_text: synthesized.summary_text.clone(),
-                source_chunk_ids: synthesized.source_chunk_ids.clone(),
-                claims: synthesized.claims.clone(),
-                summary_claims: synthesized.summary_claims.clone(),
-                synthesis_evidence: synthesized.synthesis_evidence.clone(),
-                summary_claim_verifications: summary_checks,
-                warnings: verification_warnings(&synthesized, &all_checks, false),
-                claim_verifications: checks,
-                key_point_claim_ids: Vec::new(),
-            };
-            let run = get_pipeline_run(&conn, &run_id).unwrap().unwrap();
-            let (started, _) = db::start_analysis(&mut conn, &run_id, run.state_version).unwrap();
-            let analyzed_run =
-                complete_analysis(&mut conn, &run_id, started.state_version, &analyzed).unwrap();
-            let (started, _) =
-                db::start_synthesis(&mut conn, &run_id, analyzed_run.state_version).unwrap();
-            let synthesized_run =
-                complete_synthesis(&mut conn, &run_id, started.state_version, &synthesized)
-                    .unwrap();
-            let (started, _) =
-                db::start_verification(&mut conn, &run_id, synthesized_run.state_version).unwrap();
-            complete_verification(&mut conn, &run_id, started.state_version, 0, &verified).unwrap();
-            drop(conn);
+        };
+        validate_synthesized_document_without_runtime(
+            &synthesized,
+            &analyzed,
+            &chunked,
+            &normalized,
+        )
+        .unwrap();
+        let checks = synthesized
+            .claims
+            .iter()
+            .map(|c| ClaimVerification {
+                claim_id: c.claim_id.clone(),
+                evidence_ids: c.evidence_ids.clone(),
+                verdict: ClaimVerdict::Supported,
+            })
+            .collect::<Vec<_>>();
+        let summary_checks = synthesized
+            .summary_claims
+            .iter()
+            .map(|c| ClaimVerification {
+                claim_id: c.claim_id.clone(),
+                evidence_ids: c.evidence_ids.clone(),
+                verdict: ClaimVerdict::Supported,
+            })
+            .collect::<Vec<_>>();
+        let all_checks = checks
+            .iter()
+            .chain(&summary_checks)
+            .cloned()
+            .collect::<Vec<_>>();
+        let verified = VerifiedDocument {
+            contract_extraction: None,
+            document_id: synthesized.document_id.clone(),
+            verification_version: VERIFICATION_VERSION.into(),
+            synthesis_attempt_ordinal: 0,
+            runtime_id: runtime.runtime_id().into(),
+            model_id: runtime.model_id().into(),
+            presentation_mode: synthesized.presentation_mode.clone(),
+            summary_text: synthesized.summary_text.clone(),
+            source_chunk_ids: synthesized.source_chunk_ids.clone(),
+            claims: synthesized.claims.clone(),
+            summary_claims: synthesized.summary_claims.clone(),
+            synthesis_evidence: synthesized.synthesis_evidence.clone(),
+            summary_claim_verifications: summary_checks,
+            warnings: verification_warnings(&synthesized, &all_checks, false),
+            claim_verifications: checks,
+            key_point_claim_ids: Vec::new(),
+        };
+        let run = get_pipeline_run(&conn, &run_id).unwrap().unwrap();
+        let (started, _) = db::start_analysis(&mut conn, &run_id, run.state_version).unwrap();
+        let analyzed_run =
+            complete_analysis(&mut conn, &run_id, started.state_version, &analyzed).unwrap();
+        let (started, _) =
+            db::start_synthesis(&mut conn, &run_id, analyzed_run.state_version).unwrap();
+        let synthesized_run =
+            complete_synthesis(&mut conn, &run_id, started.state_version, &synthesized).unwrap();
+        let (started, _) =
+            db::start_verification(&mut conn, &run_id, synthesized_run.state_version).unwrap();
+        complete_verification(&mut conn, &run_id, started.state_version, 0, &verified).unwrap();
+        assert_eq!(runtime.calls.load(Ordering::SeqCst), 0);
+        (run_id, verified, analyzed)
+    }
+
+    #[test]
+    fn saved_relation_support_is_checked_before_completion_without_generation() {
+        use SummaryPresentationMode::{ClaimLedgerFallback, Coherent};
+        for (mode, stale_mode) in [
+            (ClaimLedgerFallback, None),
+            (Coherent, None),
+            (ClaimLedgerFallback, Some(ClaimLedgerFallback)),
+            (Coherent, Some(Coherent)),
+            // The ledger is not presented when coherent prose is delivered.
+            (Coherent, Some(ClaimLedgerFallback)),
+        ] {
+            let database = TestDatabase::new();
+            let (run_id, verified, _) =
+                saved_relation_checkpoint(&database, &mode, stale_mode.as_ref());
             let mut reopened = init_db(&database.0).unwrap();
             let result = complete_verified_document(&mut reopened, &run_id);
-            assert_eq!(runtime.calls.load(Ordering::SeqCst), 0);
-            if stale_support {
+            if stale_mode.as_ref() == Some(&mode) {
                 let error = result.expect_err("stale relation support must not complete");
                 assert_eq!(error.code(), "INVALID_VERIFIED_DOCUMENT");
                 assert!(get_summary_artifact(&reopened, &run_id).unwrap().is_none());
@@ -13228,12 +13261,76 @@ mod tests {
                         PipelineState::Complete | PipelineState::CompleteWithWarnings
                     )));
             } else {
-                result.expect("faithful saved support must complete");
+                result.expect("faithful presented claims must complete");
                 assert!(
                     crate::pipeline::workspace::get_persisted_summary(&reopened, &run_id).is_ok()
                 );
             }
-            println!("SAVED_RELATION_COMPLETION coherent={coherent_mode} stale={stale_support} generation_calls=0");
+            println!(
+                "SAVED_RELATION_COMPLETION mode={mode:?} stale={stale_mode:?} generation_calls=0"
+            );
+        }
+    }
+
+    #[test]
+    fn completed_summaries_survive_guard_upgrade() {
+        for mode in [
+            SummaryPresentationMode::ClaimLedgerFallback,
+            SummaryPresentationMode::Coherent,
+        ] {
+            let database = TestDatabase::new();
+            let (run_id, verified, analyzed) =
+                saved_relation_checkpoint(&database, &mode, Some(&mode));
+            let mut conn = init_db(&database.0).unwrap();
+            let run = get_pipeline_run(&conn, &run_id).unwrap().unwrap();
+
+            // Recreate a previously completed run without invoking today's completion policy.
+            // This fixture has one cited item per chunk and all its verdicts were Supported.
+            let mut summary = SummaryArtifact {
+                contract_extraction: None,
+                document_id: verified.document_id.clone(),
+                summary_version: SUMMARY_VERSION.into(),
+                text: verified.summary_text.clone(),
+                warnings: verified.warnings.clone(),
+                created_at: Utc::now(),
+                integrity_hash: String::new(),
+            };
+            summary.integrity_hash = summary.calculate_integrity_hash().unwrap();
+            let mut citations = CitationArtifact {
+                contract_extraction: None,
+                document_id: verified.document_id.clone(),
+                citation_version: CITATION_VERSION.into(),
+                summary_integrity_hash: summary.integrity_hash.clone(),
+                rendered_text: verified.summary_text.clone(),
+                presentation_mode: verified.presentation_mode.clone(),
+                summary_claims: verified.summary_claims.clone(),
+                claims: verified.claims.clone(),
+                evidence: analyzed
+                    .chunks
+                    .into_iter()
+                    .flat_map(|chunk| chunk.evidence)
+                    .chain(verified.synthesis_evidence)
+                    .collect(),
+                created_at: Utc::now(),
+                integrity_hash: String::new(),
+            };
+            citations.integrity_hash = citations.calculate_integrity_hash().unwrap();
+            db::complete_summary(&mut conn, &run_id, run.state_version, &summary, &citations)
+                .unwrap();
+            drop(conn);
+
+            let reopened = init_db(&database.0).unwrap();
+            let history = crate::pipeline::workspace::get_persisted_summary(&reopened, &run_id)
+                .expect("previously completed summaries must still open");
+            assert_eq!(history.summary.text, summary.text);
+            assert_eq!(
+                get_summary_artifact(&reopened, &run_id).unwrap().unwrap(),
+                summary
+            );
+            assert_eq!(
+                get_citation_artifact(&reopened, &run_id).unwrap().unwrap(),
+                citations
+            );
         }
     }
 
