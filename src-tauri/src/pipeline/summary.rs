@@ -164,6 +164,16 @@ fn coherent_synthesis_version_supported(version: &str) -> bool {
     )
 }
 
+fn coherent_verification_version_supported(version: &str) -> bool {
+    matches!(
+        version,
+        PREVIOUS_COHERENT_VERIFICATION_VERSION
+            | PRE_DISCLOSURE_VERIFICATION_VERSION
+            | PRE_CONTEXT_VERIFICATION_VERSION
+            | VERIFICATION_VERSION
+    )
+}
+
 fn coherent_verification_versions_match(
     synthesis_version: &str,
     verification_version: &str,
@@ -829,22 +839,20 @@ fn validate_saved_support_for_completion(
         Ok(())
     }
 
-    match verified.presentation_mode {
-        SummaryPresentationMode::LegacyClaimList
-        | SummaryPresentationMode::StructuredExtraction => return Ok(()),
-        SummaryPresentationMode::ClaimLedgerFallback => {
-            let evidence = analyzed
-                .chunks
-                .iter()
-                .flat_map(|chunk| chunk.evidence.iter().cloned())
-                .collect::<Vec<_>>();
-            recheck(
-                &synthesized.claims,
-                &evidence,
-                &verified.claim_verifications,
-            )?;
-        }
-        SummaryPresentationMode::Coherent => {}
+    if !coherent_verification_version_supported(&verified.verification_version) {
+        return Ok(());
+    }
+    if verified.presentation_mode == SummaryPresentationMode::ClaimLedgerFallback {
+        let evidence = analyzed
+            .chunks
+            .iter()
+            .flat_map(|chunk| chunk.evidence.iter().cloned())
+            .collect::<Vec<_>>();
+        recheck(
+            &synthesized.claims,
+            &evidence,
+            &verified.claim_verifications,
+        )?;
     }
     recheck(
         &synthesized.summary_claims,
@@ -4596,13 +4604,7 @@ fn validate_verified_document(
             analyzed,
         );
     }
-    if matches!(
-        verified.verification_version.as_str(),
-        PREVIOUS_COHERENT_VERIFICATION_VERSION
-            | PRE_DISCLOSURE_VERIFICATION_VERSION
-            | PRE_CONTEXT_VERIFICATION_VERSION
-            | VERIFICATION_VERSION
-    ) {
+    if coherent_verification_version_supported(&verified.verification_version) {
         return validate_coherent_verified_document(verified, synthesized, analyzed, normalized);
     }
 
@@ -12722,6 +12724,22 @@ mod tests {
         assert_eq!(HIERARCHICAL_SYNTHESIS_VERSION, "4.0.0");
         assert_eq!(HIERARCHICAL_VERIFICATION_VERSION, "4.0.0");
         assert_eq!(HIERARCHICAL_SUMMARY_VERSION, "4.0.0");
+    }
+
+    #[test]
+    fn only_coherent_verification_versions_recheck_saved_verdicts() {
+        for version in ["7.0.0", "8.0.0", "9.0.0", "10.0.0"] {
+            assert!(
+                coherent_verification_version_supported(version),
+                "{version}"
+            );
+        }
+        for version in ["", "2.0.0", "6.0.0", "11.0.0"] {
+            assert!(
+                !coherent_verification_version_supported(version),
+                "{version}"
+            );
+        }
     }
 
     #[test]

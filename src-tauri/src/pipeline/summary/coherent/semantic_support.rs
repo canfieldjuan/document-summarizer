@@ -911,6 +911,83 @@ mod relation_guard_tests {
     }
 
     #[test]
+    fn assignments_match_within_their_own_scope() {
+        let terms = evidence("The tier is Basic during trial. The tier is Premium during renewal.");
+        for (claim, expected) in [
+            ("The tier is Basic during trial.", true),
+            ("The tier is Premium during renewal.", true),
+            ("The tier is Basic.", false),
+            ("The tier is Basic during renewal.", false),
+            ("The tier is Basic during suspension.", false),
+            ("The tier is not Basic during trial.", false),
+        ] {
+            assert_eq!(
+                semantic_fidelity_supported(claim, &[&terms]),
+                expected,
+                "{claim}"
+            );
+        }
+        let conflicting = evidence("The tier is Premium during trial.");
+        assert!(!semantic_fidelity_supported(
+            "The tier is Basic during trial.",
+            &[&terms, &conflicting],
+        ));
+    }
+
+    #[test]
+    fn coordinated_assignments_keep_their_proposition_boundaries() {
+        let terms =
+            evidence("The tier is Basic during trial, and the tier is Premium during renewal.");
+        for claim in [
+            terms.exact_quote.as_str(),
+            "The tier is Premium during renewal.",
+            "The tier is Basic during trial.",
+        ] {
+            assert!(semantic_fidelity_supported(claim, &[&terms]), "{claim}");
+        }
+        assert!(!semantic_fidelity_supported(
+            "The tier is Premium during trial.",
+            &[&terms]
+        ));
+    }
+
+    #[test]
+    fn projecting_a_grant_keeps_neighboring_modal_propositions() {
+        assert_eq!(
+            verify_proposition_clauses(
+                "Tenant must not enter, and Landlord will permit Tenant to park."
+            ),
+            ["Tenant must not enter", "Tenant may park"]
+        );
+        assert_eq!(
+            verify_proposition_clauses("Landlord will permit Tenant to park?"),
+            ["Landlord will permit Tenant to park"]
+        );
+        for (source, altered) in [
+            (
+                "Tenant must not enter, and Landlord will permit Tenant to park.",
+                "Tenant must enter, and Landlord will permit Tenant to park.",
+            ),
+            (
+                "Landlord will permit Tenant to park, and Tenant must not enter.",
+                "Landlord will permit Tenant to park, and Tenant must enter.",
+            ),
+            (
+                "Tenant shall pay rent monthly, and Landlord will permit Tenant to park.",
+                "Tenant shall not pay rent monthly, and Landlord will permit Tenant to park.",
+            ),
+            (
+                "Landlord will permit Tenant to park, and Tenant may not sublet the unit.",
+                "Landlord will permit Tenant to park, and Tenant may sublet the unit.",
+            ),
+        ] {
+            let item = evidence(source);
+            assert!(semantic_fidelity_supported(source, &[&item]), "{source}");
+            assert!(!semantic_fidelity_supported(altered, &[&item]), "{altered}");
+        }
+    }
+
+    #[test]
     fn coordinated_quotes_keep_supported_verdicts() {
         for quote in [
             "The pump ensures safety, and the motor is safe.",
@@ -3683,7 +3760,7 @@ fn definition_relation(clause: &str) -> Option<DefinitionRelation> {
         scope,
         negated,
         prescribed_assignment: prescribed
-            .then(|| verify_modal_predicates(clause, true, false))
+            .then(|| verify_modal_predicates(clause, true))
             .and_then(|mut predicates| (predicates.len() == 1).then(|| predicates.remove(0))),
         plain_assignment: !prescribed,
     })
@@ -3695,29 +3772,34 @@ struct DefinitionDecision {
 }
 
 fn definition_value_decision(claim: &str, evidence: &[&EvidenceItem]) -> DefinitionDecision {
+    fn assignments(text: &str) -> impl Iterator<Item = DefinitionRelation> {
+        claim_propositions(text).filter_map(|clause| definition_relation(&clause))
+    }
+
     let sources = evidence
         .iter()
-        .flat_map(|item| semantic_clauses(&item.exact_quote))
-        .filter_map(|clause| definition_relation(&clause))
+        .flat_map(|item| assignments(&item.exact_quote))
         .collect::<Vec<_>>();
     let mut decision = DefinitionDecision {
         supported: true,
         released_modals: Vec::new(),
     };
-    for assignment in claim_propositions(claim).filter_map(|clause| definition_relation(&clause)) {
-        let paired = sources
+    for assignment in assignments(claim) {
+        let mut paired = sources
             .iter()
             .filter(|source| source.subject == assignment.subject)
             .collect::<Vec<_>>();
         if paired.is_empty() {
             continue;
         }
-        let equal = paired.iter().all(|source| {
-            source.value == assignment.value
-                && source.scope == assignment.scope
-                && source.negated == assignment.negated
-        });
-        if !equal {
+        // A known subject needs a witness in this scope. A dropped qualifier
+        // cannot borrow a value from a different scope.
+        paired.retain(|source| source.scope == assignment.scope);
+        if paired.is_empty()
+            || paired.iter().any(|source| {
+                source.value != assignment.value || source.negated != assignment.negated
+            })
+        {
             decision.supported = false;
             continue;
         }
@@ -3735,7 +3817,7 @@ fn definition_value_decision(claim: &str, evidence: &[&EvidenceItem]) -> Definit
 // Use the existing predicate/context owner to recognize an assertion of the
 // same source proposition with its modal removed. No writer parser is changed.
 fn plain_assertion_for_modal(claim: &str, source: &ModalPredicate) -> Option<ModalPredicate> {
-    for clause in verify_proposition_clauses(claim, true)
+    for clause in verify_proposition_clauses(claim)
         .into_iter()
         .flat_map(|clause| clause.split(',').map(str::to_owned).collect::<Vec<_>>())
     {
@@ -4433,32 +4515,24 @@ fn permission_propositions_match(
 // Verify readers consume one actor/may/action identity before constructing
 // bounded modal contexts. The raw source remains owned by its EvidenceItem;
 // the permission matcher retains the complete action for its separate comparison.
-fn verify_proposition_clauses(text: &str, claim_side: bool) -> Vec<String> {
-    semantic_clause_parts(text)
-        .flat_map(|part| {
-            let owned_text = if part.question {
-                format!("{}?", part.text)
-            } else {
-                part.text.clone()
-            };
-            let parsed = permission_propositions(&owned_text);
-            if let Some(propositions) = parsed.filter(|read| {
-                read.propositions
-                    .iter()
-                    .any(|item| item.form == PermissionForm::Grant)
-            }) {
-                let mut projected = Vec::new();
-                for item in propositions.propositions {
-                    if !item.asserted {
-                        continue;
-                    }
+fn verify_proposition_clauses(text: &str) -> Vec<String> {
+    let mut clauses = Vec::new();
+    for part in semantic_clause_parts(text) {
+        // A grant replaces only its own proposition. Preserve neighboring
+        // obligations, prohibitions and permissions in their original order.
+        for original in independent_propositions(&part.text) {
+            let before = clauses.len();
+            let question = part.question.then(|| format!("{original}?"));
+            let owned_text = question.as_deref().unwrap_or(&original);
+            if let Some(read) = permission_propositions(owned_text) {
+                for item in read.propositions.into_iter().filter(|item| item.asserted) {
                     match (&item.complement, item.form) {
-                        (_, PermissionForm::OriginalModal) => projected.push(item.raw_clause),
+                        (_, PermissionForm::OriginalModal) => clauses.push(item.raw_clause),
                         (
                             PermissionComplement::ActorAction { raw_subject, .. },
                             PermissionForm::Grant,
                         ) => {
-                            projected.push(format!(
+                            clauses.push(format!(
                                 "{} may {}{}",
                                 raw_subject,
                                 if item.negated { "not " } else { "" },
@@ -4468,17 +4542,13 @@ fn verify_proposition_clauses(text: &str, claim_side: bool) -> Vec<String> {
                         _ => {}
                     }
                 }
-                if !projected.is_empty() {
-                    return projected;
-                }
             }
-            if claim_side {
-                independent_propositions(&part.text)
-            } else {
-                vec![part.text]
+            if clauses.len() == before {
+                clauses.push(original);
             }
-        })
-        .collect()
+        }
+    }
+    clauses
 }
 
 fn permission_equivalence(claim: &str, evidence: &[&EvidenceItem]) -> Option<()> {
@@ -4684,8 +4754,8 @@ fn modal_force_supported(claim: &str, evidence: &[&EvidenceItem]) -> bool {
     definitions.supported && modal_force_with_definitions(claim, evidence, &definitions)
 }
 
-fn verify_modal_predicates(text: &str, strong: bool, claim_side: bool) -> Vec<ModalPredicate> {
-    let clauses = verify_proposition_clauses(text, claim_side);
+fn verify_modal_predicates(text: &str, strong: bool) -> Vec<ModalPredicate> {
+    let clauses = verify_proposition_clauses(text);
     clauses
         .into_iter()
         .flat_map(|clause| clause.split(',').map(str::to_owned).collect::<Vec<_>>())
@@ -4754,14 +4824,14 @@ fn modal_force_with_definitions(
     }
     let weak_source = evidence
         .iter()
-        .flat_map(|item| verify_modal_predicates(&item.exact_quote, false, false))
+        .flat_map(|item| verify_modal_predicates(&item.exact_quote, false))
         .collect::<Vec<_>>();
     let strong_source = evidence
         .iter()
-        .flat_map(|item| verify_modal_predicates(&item.exact_quote, true, false))
+        .flat_map(|item| verify_modal_predicates(&item.exact_quote, true))
         .collect::<Vec<_>>();
-    let strong_claim = verify_modal_predicates(claim, true, true);
-    let weak_claim = verify_modal_predicates(claim, false, true);
+    let strong_claim = verify_modal_predicates(claim, true);
+    let weak_claim = verify_modal_predicates(claim, false);
     let Some(()) = permission_equivalence(claim, evidence) else {
         return false;
     };
