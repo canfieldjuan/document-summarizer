@@ -65,9 +65,13 @@ impl CatalogV1 {
             }
             for block in &page.content {
                 let mut cursor = 0;
-                for &(start, end) in furniture.retained_ranges(&block.block_id) {
+                let ranges = furniture.retained_ranges(&block.block_id);
+                for (position, &(start, end)) in ranges.iter().enumerate() {
                     record_gap(&mut catalog.pages[index].spans, block, cursor..start);
-                    for (bytes, complete) in boundaries.units(block, start..end, page.page_number) {
+                    let more_in_block = position + 1 < ranges.len();
+                    for (bytes, complete) in
+                        boundaries.units(block, start..end, page.page_number, more_in_block)
+                    {
                         context.append(&mut catalog.pages, block, bytes, complete);
                     }
                     cursor = end;

@@ -644,7 +644,7 @@ fn second_review_positive_breaks_preserve_the_next_point() {
         "4. Fees apply.",
         "(b) Payment applies.",
         "Section 3. Term. Fees apply.",
-        "TERMS AND CONDITIONS\nFees apply.",
+        "TERMS AND CONDITIONS\n\nFees apply.",
     ] {
         assert_eq!(
             quotes(&build(&["The previous text is", next]).pages[1]),
@@ -764,5 +764,97 @@ fn second_review_clause_markers_must_follow_a_sentence_boundary() {
         "The reference is Plan.B. in the appendix.",
     ] {
         assert_eq!(quotes(&build(&[sentence]).pages[0]), [sentence]);
+    }
+}
+
+#[test]
+fn third_review_wrapped_first_lines_need_a_blank_separator() {
+    let mut leaked = Vec::new();
+    for (before, fragment) in [
+        ("The buyer shall notify", "Acme Supply\nbefore delivery."),
+        (
+            "Send every cancellation notice to",
+            "Acme Supply\nwithin ten days.",
+        ),
+        ("The seller will not be", "Liable\nfor delay."),
+        ("The buyer agrees to", "TERMS AND CONDITIONS\nFees apply."),
+        ("The buyer shall notify", "Acme Supply\r\nbefore delivery."),
+        ("The buyer shall notify", "Acme Supply."),
+        (
+            "The buyer shall notify",
+            "the recipient\n\nbefore delivery.",
+        ),
+    ] {
+        let next = format!("{fragment} Notices are due Monday.");
+        if quotes(&build(&[before, &next]).pages[1]) != ["Notices are due Monday."] {
+            leaked.push(fragment);
+        }
+    }
+    assert!(leaked.is_empty(), "{leaked:?}");
+    for next in [
+        "Delivery Terms\n\nNotices are due Monday.",
+        "Delivery Terms\r\n \t\r\nNotices are due Monday.",
+    ] {
+        assert_eq!(quotes(&build(&["The draft ends", next]).pages[1]), [next]);
+    }
+}
+
+#[test]
+fn third_review_capitals_alone_do_not_end_a_clause() {
+    for (tail, fragment) in [
+        ("THE SELLER DISCLAIMS", "all warranties."),
+        ("BUYER WAIVES", "all claims."),
+        ("BUYER\tWAIVES", "all claims."),
+        ("SHALL", "give notice."),
+    ] {
+        let next = format!("{fragment} Notices are due Monday.");
+        assert_eq!(
+            quotes(&build(&[tail, &next]).pages[1]),
+            ["Notices are due Monday."],
+            "{tail}"
+        );
+    }
+    let footer = "Fee terms apply.\nCUSTOMER COPY";
+    let doc = build(&[footer, "Delivery is free.", footer]);
+    assert_eq!(quotes(&doc.pages[1]), ["Delivery is free."]);
+    assert_eq!(removed(&doc.pages[0]), 0);
+}
+
+#[test]
+fn third_review_only_a_set_apart_cover_introduces_the_body_across_a_credit() {
+    let second = format!("{CREDIT}  2\nPayment is due Friday.");
+    for before in ["THE SELLER DISCLAIMS\n\n", "SERVICE AGREEMENT\n"] {
+        let first = format!("{before}{CREDIT}  1\n\nall warranties. Work resumes.");
+        let doc = build(&[&first, &second]);
+        assert_eq!(removed(&doc.pages[0]), 1);
+        assert_eq!(quotes(&doc.pages[0]), ["Work resumes."], "{before}");
+    }
+    let first = format!("SERVICE AGREEMENT\n\n{CREDIT}  1");
+    let doc = build(&[&first, &second]);
+    assert!(quotes(&doc.pages[1]).is_empty());
+}
+
+#[test]
+fn third_review_contact_value_must_follow_a_lone_label() {
+    let next = "The buyer must pay within ten days.";
+    for tail in [
+        "Email:\nhelp@example.org",
+        "Contact details\n\nEmail: \r\n  sales12@example.org",
+        "Phone:\n(555) 555-0100",
+    ] {
+        assert_eq!(quotes(&build(&[tail, next]).pages[1]), [next], "{tail}");
+    }
+    for tail in [
+        "Send every notice to\nhelp@example.org",
+        "Send every notice to:\nhelp@example.org",
+        "Email\nhelp@example.org",
+        "Email:\n\nhelp@example.org",
+        "Email:\nOffice help@example.org",
+        "Email:\nhelp@example.org before",
+        "Email:\nhelp@invalid",
+        "Phone:\n555-01",
+        "Fees apply. Email:\nhelp@example.org",
+    ] {
+        assert!(quotes(&build(&[tail, next]).pages[1]).is_empty(), "{tail}");
     }
 }

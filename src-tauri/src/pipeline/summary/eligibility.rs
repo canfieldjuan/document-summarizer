@@ -119,12 +119,16 @@ pub(super) fn contact_row(text: &str) -> bool {
         .map_or("", |(name, _)| name);
     let value = text[name.len()..].trim_start();
     let name = name.trim_end().trim_end_matches(':');
-    (name.is_empty() || heading_title(name, 1))
-        && ((!value.contains(char::is_whitespace) && email_marker(value))
-            || value
-                .chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.' | ' '))
-                && phone_marker(value))
+    (name.is_empty() || heading_title(name, 1)) && contact_value(value)
+}
+
+#[cfg(test)]
+pub(super) fn contact_value(value: &str) -> bool {
+    (!value.contains(char::is_whitespace) && email_marker(value))
+        || value
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.' | ' '))
+            && phone_marker(value)
 }
 
 fn phone_marker_v11(text: &str) -> bool {

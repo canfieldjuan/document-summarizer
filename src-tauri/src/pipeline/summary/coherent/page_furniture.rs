@@ -101,7 +101,7 @@ fn counter_shape(text: &str, page: u32, expected: Option<usize>) -> Option<Strin
     Some(text.replacen(&bare, "#", 1))
 }
 
-fn running_label(text: &str, page: u32) -> bool {
+pub(in crate::pipeline::summary) fn running_label(text: &str, page: u32) -> bool {
     let text = text.trim();
     if text.len() > 120
         || text.split_whitespace().count() > 12

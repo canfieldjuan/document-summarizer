@@ -176,6 +176,7 @@ impl<'a> ListBoundaries<'a> {
         block: &super::NormalizedBlock,
         range: std::ops::Range<usize>,
         page: u32,
+        more_in_block: bool,
     ) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> {
         let source = &block.text[range.clone()];
         let carry = self.open && !section_start(source.trim_start());
@@ -212,7 +213,13 @@ impl<'a> ListBoundaries<'a> {
         // A completed continuation must not poison the next range.
         if let Some(last) = result.last() {
             let offset = range.start + last.start;
+            // A title set apart before excluded furniture can introduce the
+            // body in this same block. Never use it to release another page.
+            let cover = more_in_block
+                && blank_after_first_line(source)
+                && super::coherent::page_furniture::running_label(source, page);
             self.open = !last.complete
+                && !cover
                 && !self.repeated.contains(&(block.block_id.as_str(), offset))
                 && !separate_row(source, last, page);
             if carry {
@@ -238,7 +245,15 @@ fn line_start(source: &str, offset: usize) -> bool {
 fn separate_row(source: &str, unit: &Unit, page: u32) -> bool {
     use super::{coherent::page_furniture, eligibility};
     let text = &source[unit.start..unit.end];
-    if !line_start(source, unit.start) || text.contains('\n') {
+    // A wrapped contact field needs both its own label row and a value
+    // occupying the entire next row. Prose ending in an address can continue.
+    if let Some((before, value)) = text.rsplit_once('\n') {
+        let label = before.rsplit('\n').next().unwrap();
+        return line_start(source, unit.start + before.len() - label.len())
+            && lone_label(label.trim())
+            && eligibility::contact_value(value.trim());
+    }
+    if !line_start(source, unit.start) {
         return false;
     }
     let bare = text
@@ -251,10 +266,16 @@ fn separate_row(source: &str, unit: &Unit, page: u32) -> bool {
         || page_furniture::page_number(text, page)
         || eligibility::contact_row(text)
         || text.ends_with("___") && (label.is_empty() || eligibility::heading_title(label, 1))
-        || (text.ends_with(':')
-            && !label.contains(char::is_whitespace)
-            && eligibility::heading_title(label, 1))
-        || printed_label(text)
+        || lone_label(text)
+        // A longer uppercase tail needs the same-edge evidence in ListBoundaries.
+        || !text.contains(char::is_whitespace) && printed_label(text)
+}
+
+#[cfg(test)]
+fn lone_label(text: &str) -> bool {
+    text.strip_suffix(':').is_some_and(|label| {
+        !label.contains(char::is_whitespace) && super::eligibility::heading_title(label, 1)
+    })
 }
 
 #[cfg(test)]
@@ -304,15 +325,21 @@ fn after_marker(text: &str) -> Option<&str> {
 }
 
 #[cfg(test)]
+fn blank_after_first_line(text: &str) -> bool {
+    text.lines()
+        .nth(1)
+        .is_some_and(|next| next.trim().is_empty())
+}
+
+#[cfg(test)]
 fn section_start(text: &str) -> bool {
     let line = text.lines().next().unwrap_or("");
     after_marker(text).is_some()
         || line
             .split_once(':')
             .is_some_and(|(label, _)| printed_label(label))
-        || text.split_once('\n').is_some_and(|(line, _)| {
-            super::eligibility::heading_title(line.trim_end().trim_end_matches(['.', ':']), 1)
-        })
+        || blank_after_first_line(text)
+            && super::eligibility::heading_title(line.trim_end().trim_end_matches(['.', ':']), 1)
 }
 
 // Unicode sentence boundaries can include a following lowercase ordinal
