@@ -347,10 +347,14 @@ pub(super) fn classify(text: &str) -> Option<Omission> {
 /// Restrict residual model discretion to short title-shaped text without values,
 /// sentence punctuation, or common assertion/obligation/exception markers.
 pub(super) fn heading_admitted(text: &str) -> bool {
+    heading_title(text, 2)
+}
+
+pub(super) fn heading_title(text: &str, minimum_words: usize) -> bool {
     let text = text.trim();
     let words = text.split_whitespace().collect::<Vec<_>>();
     if text.chars().count() > 120
-        || !(2..=12).contains(&words.len())
+        || !(minimum_words..=12).contains(&words.len())
         || !text.chars().all(|c| c.is_alphabetic() || c.is_whitespace())
     {
         return false;

@@ -372,3 +372,221 @@ fn only_a_bounded_form_can_separate_from_an_unpunctuated_heading() {
     assert_eq!(doc.pages[0].spans.len(), 1);
     assert!(quotes(&doc.pages[0]).is_empty());
 }
+
+const CREDIT: &str = "Z Document P4 – 2023. Copyright 2021. All rights reserved.\nMarks are trademarks of Example. This document was electronically produced by Example, Inc. license number 45. Electronic copying of this Sample is prohibited and\nconstitutes a violation of copyright laws.";
+
+#[test]
+fn review_full_credit_counter_and_adjacent_terms() {
+    let first = format!("SERVICE AGREEMENT\n\n{CREDIT}  1\n\nPayment is due Friday.");
+    let second = format!("{CREDIT}  2\nPayment is due Friday.");
+    for page in build(&[&first, &second]).pages {
+        assert_eq!(removed(&page), 1);
+        assert_eq!(quotes(&page), ["Payment is due Friday."]);
+    }
+}
+
+#[test]
+fn review_counter_shapes_keep_independent_prose() {
+    for (one, two) in [
+        ("1", "2"),
+        ("1/2", "2/2"),
+        ("1 / 2", "2 / 2"),
+        ("Page 1", "Page 2"),
+    ] {
+        let due = "Payment is due Friday.";
+        let cancel = "Either party may cancel.";
+        for rows in [
+            [format!("{due}\n{one}"), format!("{cancel}\n{two}")],
+            [format!("{one}\n{due}"), format!("{two}\n{cancel}")],
+        ] {
+            let catalog = build(&[&rows[0], &rows[1]]);
+            assert_eq!(quotes(&catalog.pages[1]), [cancel], "{two}");
+            assert_eq!(quotes(&catalog.pages[0]), [due]);
+            assert!(catalog.pages.iter().all(|p| removed(p) == 1));
+        }
+    }
+}
+
+#[test]
+fn review_unrelated_tails_do_not_open_a_sentence() {
+    for row in [
+        "Example Company 555-0100",
+        "Signature __________",
+        "COPY",
+        "9",
+    ] {
+        let source = format!("Fees apply.\n{row}");
+        let doc = build(&[&source, "Either party may cancel."]);
+        assert_eq!(quotes(&doc.pages[1]), ["Either party may cancel."], "{row}");
+        assert_eq!(removed(&doc.pages[0]), 0);
+    }
+    let doc = build(&[
+        "The buyer shall",
+        "deliver the goods. Regular hours resume.",
+    ]);
+    assert_eq!(quotes(&doc.pages[1]), ["Regular hours resume."]);
+}
+
+#[test]
+fn review_clause_heading_governs_first_point_only() {
+    for heading in [
+        "3. Liability.",
+        "Liability.",
+        "3.2. Limited Liability.",
+        "3.\n\nLiability.",
+    ] {
+        let clause = format!("{heading} Liability is limited to fees paid.");
+        let source = format!("{clause} Notices are due Monday.");
+        assert_eq!(
+            quotes(&build(&[&source]).pages[0]),
+            [&clause, "Notices are due Monday."]
+        );
+    }
+}
+
+#[test]
+fn review_unfinished_forms_withhold_both_sides() {
+    for text in [
+        "Payment: $800\nUnless the buyer",
+        "Name: Ada\nBalance: $30\nUnless the buyer",
+        "Fee: $30 unless",
+        "Fee: $30 unless the buyer",
+        "Fee: $30\nSubject to:",
+    ] {
+        let doc = build(&[text, "obtains a waiver. Notices are due Monday."]);
+        assert!(quotes(&doc.pages[0]).is_empty(), "{text}");
+        assert_eq!(quotes(&doc.pages[1]), ["Notices are due Monday."]);
+    }
+    for text in [
+        "Fee: $30",
+        "Fee: $30 unless waived.",
+        "Fee: $30\nUnless the buyer obtains a waiver.",
+    ] {
+        assert_eq!(quotes(&build(&[text]).pages[0]), [text]);
+    }
+}
+
+#[test]
+fn review_field_labels_are_not_conditions() {
+    let source = "Name: Ada\nWhen: Friday";
+    assert_eq!(quotes(&build(&[source]).pages[0]), [source]);
+    assert!(quotes(&build(&["Fee: $30 unless\nName: Ada"]).pages[0]).is_empty());
+}
+
+#[test]
+fn review_wrapped_credit_after_license_row() {
+    let row = CREDIT.replace("45. Electronic", "45.\nElectronic");
+    let source = format!("{row}\nPayment is due Friday.");
+    for page in build(&[&source, &source]).pages {
+        assert_eq!(quotes(&page), ["Payment is due Friday."]);
+        assert_eq!(page.spans[0].bytes, 0..row.len() + 1);
+    }
+}
+
+#[test]
+fn review_label_does_not_bind_the_next_page() {
+    let doc = build(&["Terms apply.\nSignature:", "Either party may cancel."]);
+    assert_eq!(quotes(&doc.pages[1]), ["Either party may cancel."]);
+}
+
+#[test]
+fn credit_bounds_preserve_lookalikes_and_interior_lines() {
+    for text in [
+        CREDIT.replace("rights reserved", "rights reserved here"),
+        CREDIT.replace("This document was", "This file was"),
+        CREDIT.replace("license number", "reference number"),
+        CREDIT.replace("Inc. license", "Inc license"),
+        CREDIT.replace("electronically produced", "printed"),
+        CREDIT.replace("Electronic copying", "Late payment"),
+        CREDIT.replace("is prohibited", "is allowed"),
+        CREDIT.replace("copyright laws.", "copyright laws. Fees apply."),
+        CREDIT.replace("this Sample", "this $50 Sample"),
+        IMPRINT.replace("Copyright ", "Copyrighted "),
+        CREDIT
+            .replace("Example, Inc.", "Example copyright laws.")
+            .split_once("45.")
+            .unwrap()
+            .0
+            .to_string()
+            + "45",
+    ] {
+        assert!(
+            build(&[&text, &text]).pages.iter().all(|p| removed(p) == 0),
+            "{text}"
+        );
+    }
+    let wrapped = CREDIT.replace("Electronic copying", "Electronic\ncopying");
+    assert!(build(&[&wrapped, &wrapped])
+        .pages
+        .iter()
+        .all(|p| p.furniture_only));
+    let rows = [1, 2].map(|p| format!("{IMPRINT}\nPage {p} of 5"));
+    for page in build(&[&rows[0], &rows[1]]).pages {
+        assert_eq!(page.spans[0].bytes.end, IMPRINT.len() + 1);
+    }
+    for (first, second) in [
+        ("Terms apply.", "DRAFT\nFees apply."),
+        ("Terms apply.\nDRAFT", "Fees apply."),
+        (&*format!("Terms apply.\n{IMPRINT}"), "Fees apply."),
+    ] {
+        let (doc, chunks) = block_pair(first, second);
+        assert!(CatalogV1::build(&doc, &chunks)
+            .unwrap()
+            .pages
+            .iter()
+            .all(|p| removed(p) == 0));
+    }
+}
+
+#[test]
+fn heading_and_open_range_limits() {
+    let is_heading = |s: &str| eligibility::heading_title(s, 1);
+    assert!(!is_heading(&"A".repeat(121)));
+    assert!(!is_heading(&"Word ".repeat(13)));
+    assert!(!is_heading("Important #1"));
+    assert!(!is_heading("Title2"));
+    assert!(quotes(&build(&["3. Liability."]).pages[0]).is_empty());
+    for (start, keeps_next) in [("The buyer agrees to", false), ("Example 555-0100", true)] {
+        let page = &build(&[start, "provide notice."]).pages[1];
+        assert_eq!(!quotes(page).is_empty(), keeps_next);
+    }
+    assert_eq!(
+        quotes(&build(&["Unfinished prose\n\nitem: $30"]).pages[0]),
+        ["item: $30"]
+    );
+}
+
+#[test]
+fn field_boundaries_preserve_complete_values() {
+    for s in ["Fee: $30,", "Terms: Buyer shall"] {
+        assert!(quotes(&build(&[s]).pages[0]).is_empty());
+    }
+    for s in ["Details:\nName: Ada", "Name: Ada\nFee: $30 unless waived."] {
+        assert_eq!(quotes(&build(&[s]).pages[0]), [s]);
+    }
+    assert_eq!(
+        quotes(&build(&["Fees apply.\nName: Ada"]).pages[0]),
+        ["Fees apply."]
+    );
+}
+
+#[test]
+fn review_interior_credit_is_not_a_page_edge() {
+    let body = "Ordinary text.\n".repeat(18);
+    let rows = [1, 2].map(|p| format!("{body}{CREDIT}  {p}\nPayment is due Friday."));
+    assert!(build(&[&rows[0], &rows[1]])
+        .pages
+        .iter()
+        .all(|p| removed(p) == 0));
+    let row = format!("{CREDIT}  1\nMore text.");
+    let (mut doc, mut chunks) = block_pair("Terms apply.", &row);
+    doc.pages[1].content[1].text = row.replace("  1\n", "  2\n");
+    let chunk = &mut chunks.chunks[0];
+    chunk.text.truncate(chunk.text.len() - row.len());
+    chunk.text.push_str(&doc.pages[1].content[1].text);
+    assert!(CatalogV1::build(&doc, &chunks)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| removed(p) == 0));
+}

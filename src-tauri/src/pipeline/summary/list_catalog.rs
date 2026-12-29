@@ -106,16 +106,16 @@ impl CatalogV1 {
 // Within a retained range the segmenter joins governing clauses. At a
 // discontinuity we cannot quote across the gap. Withhold both sides instead.
 #[derive(Default)]
-struct Context {
+struct Context<'a> {
     previous: Option<(usize, usize)>,
-    open: bool,
+    open: Option<&'a str>,
 }
 
-impl Context {
+impl<'a> Context<'a> {
     fn append(
         &mut self,
         pages: &mut [Page],
-        block: &NormalizedBlock,
+        block: &'a NormalizedBlock,
         bytes: Range<usize>,
         complete: bool,
         starts_range: bool,
@@ -127,14 +127,20 @@ impl Context {
                 pages[page].spans[index].content = Content::Incomplete;
             }
         }
-        let content = if !complete || (starts_range && self.open) || detached {
+        let content = if !complete
+            || (starts_range
+                && self
+                    .open
+                    .is_some_and(|previous| quote_segments::continues(previous, text)))
+            || detached
+        {
             Content::Incomplete
         } else if text.chars().count() > MAX_CLAIM_CHARACTERS {
             Content::Oversize
         } else {
             Content::Exact(text.to_owned())
         };
-        self.open = !complete;
+        self.open = (!complete).then_some(text);
         let page = pages.len() - 1;
         self.previous = Some((page, pages[page].spans.len()));
         pages[page].spans.push(Span {
