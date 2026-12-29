@@ -152,13 +152,13 @@ fn prose_with_boundary(
 enum RangeEnd {
     Independent,
     Unfinished,
+    Question,
     WrappedContact,
 }
 
 #[cfg(test)]
 pub(super) struct ListBoundaries<'a> {
     prior: RangeEnd,
-    after_question: bool,
     repeated: std::collections::HashSet<(&'a str, usize)>,
 }
 
@@ -186,7 +186,6 @@ impl<'a> ListBoundaries<'a> {
         }
         Self {
             prior: RangeEnd::Independent,
-            after_question: false,
             repeated,
         }
     }
@@ -200,21 +199,22 @@ impl<'a> ListBoundaries<'a> {
     ) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> {
         let source = &block.text[range.clone()];
         let opening = source.trim_start();
+        let mut after_question = matches!(self.prior, RangeEnd::Question);
         let carry = match self.prior {
             RangeEnd::Independent => false,
-            RangeEnd::Unfinished => !section_start(opening),
+            RangeEnd::Question | RangeEnd::Unfinished => !section_start(opening),
             // The label and address can interrupt a governing condition.
             // Require evidence from the next range before releasing it.
             RangeEnd::WrappedContact => !clause_marker(opening)
                 .is_some_and(|(rest, _)| rest.starts_with(char::is_uppercase)),
         };
-        let mut result = Vec::new();
+        let mut result: Vec<Unit> = Vec::new();
         let mut prefix = None;
         for group in groups(source, super::MAX_CLAIM_CHARACTERS) {
             let text = &source[group.start..group.end];
             let values = form_values(text, false);
             let units = if values.is_empty() {
-                list_prose(source, group, self.after_question)
+                list_prose(source, group, after_question)
             } else {
                 vec![Unit {
                     complete: !values.iter().any(|v| unfinished_condition(v.trim_end())),
@@ -223,17 +223,27 @@ impl<'a> ListBoundaries<'a> {
             };
             for mut unit in units {
                 if !(carry && result.is_empty())
-                    && clause_heading(source, &unit, prefix, self.after_question)
+                    && clause_heading(source, &unit, prefix, after_question)
                 {
                     prefix.get_or_insert(unit.start);
                     continue;
                 }
                 unit.start = prefix.take().unwrap_or(unit.start);
-                self.after_question = question(&source[unit.start..unit.end]);
+                // A question governs the next answer, including a run of
+                // questions with one answer. Only this range owns the bytes.
+                let text = &source[unit.start..unit.end];
+                if after_question && after_marker(text).is_none() {
+                    if let Some(prompt) = result.pop() {
+                        unit.start = prompt.start;
+                    }
+                }
+                after_question = question(text);
+                unit.complete &= !after_question;
                 result.push(unit);
             }
         }
         if let Some(start) = prefix {
+            after_question = false;
             result.push(Unit {
                 start,
                 end: source.trim_end().len(),
@@ -249,7 +259,9 @@ impl<'a> ListBoundaries<'a> {
             let cover = more_in_block
                 && blank_after_first_line(source)
                 && super::coherent::page_furniture::running_label(source, page);
-            self.prior = if last.complete
+            self.prior = if after_question {
+                RangeEnd::Question
+            } else if last.complete
                 || cover
                 || self.repeated.contains(&(block.block_id.as_str(), offset))
             {
@@ -416,26 +428,32 @@ fn question(text: &str) -> bool {
 // immediately before a confirmed marker, retaining abbreviation protection.
 #[cfg(test)]
 fn list_prose(source: &str, group: Unit, after_question: bool) -> Vec<Unit> {
-    // The historical abbreviation rule protects “No. 12”. Only a complete
-    // answer to a question on its own line disambiguates the negative here.
+    // Keep “No. 12.” intact. After a question, a paragraph end, a separate
+    // row or the next clause distinguishes a negative from a reference.
+    // Use the same decision before a marker and inside the resulting slice.
     let boundary = |start: usize, end: usize, limit: usize| {
         if analysis_sentence_boundary(source, start, end, limit, false) {
             return true;
         }
-        let before = source[..start].trim_end();
-        let row_start = end - source[start..end].trim_start().len();
-        let row_end = start + source[start..end].trim_end().len();
-        source[start..end].trim().eq_ignore_ascii_case("no.")
-            && (if before.is_empty() {
-                after_question
-            } else {
-                question(before)
-            })
-            && line_start(source, row_start)
-            && source[row_end..limit]
-                .lines()
-                .next()
-                .is_none_or(|s| s.trim().is_empty())
+        let printed = source[start..end].trim_end();
+        let token = printed.split_whitespace().next_back().unwrap_or_default();
+        if !token.eq_ignore_ascii_case("no.") {
+            return false;
+        }
+        let row_end = start + printed.len();
+        let row_start = row_end - token.len();
+        let before = source[..row_start].trim_end();
+        let follows_question = if before.is_empty() {
+            after_question
+        } else {
+            question(before)
+        };
+        let rest = &source[row_end..group.end];
+        follows_question
+            && (rest.is_empty()
+                || line_start(source, row_start)
+                    && rest.lines().next().is_none_or(|s| s.trim().is_empty())
+                || after_marker(rest.trim_start()).is_some_and(|body| !body.is_empty()))
     };
     let mut units = Vec::new();
     let mut start = group.start;
@@ -444,7 +462,7 @@ fn list_prose(source: &str, group: Unit, after_question: bool) -> Vec<Unit> {
         let rest = &source[end..group.end];
         if rest.starts_with(char::is_whitespace)
             && after_marker(rest.trim_start()).is_some()
-            && analysis_sentence_boundary(source, start, end, group.end, false)
+            && boundary(start, end, group.end)
         {
             units.extend(prose_with_boundary(
                 source,
