@@ -45,6 +45,7 @@ impl CatalogV1 {
             pages: Vec::with_capacity(doc.pages.len()),
         };
         let mut context = Context::default();
+        let mut boundaries = quote_segments::ListBoundaries::new(doc);
         for (index, page) in doc.pages.iter().enumerate() {
             let text = page
                 .content
@@ -66,11 +67,8 @@ impl CatalogV1 {
                 let mut cursor = 0;
                 for &(start, end) in furniture.retained_ranges(&block.block_id) {
                     record_gap(&mut catalog.pages[index].spans, block, cursor..start);
-                    for (position, (range, complete)) in
-                        quote_segments::list_units(&block.text[start..end]).enumerate()
-                    {
-                        let bytes = start + range.start..start + range.end;
-                        context.append(&mut catalog.pages, block, bytes, complete, position == 0);
+                    for (bytes, complete) in boundaries.units(block, start..end, page.page_number) {
+                        context.append(&mut catalog.pages, block, bytes, complete);
                     }
                     cursor = end;
                 }
@@ -106,19 +104,17 @@ impl CatalogV1 {
 // Within a retained range the segmenter joins governing clauses. At a
 // discontinuity we cannot quote across the gap. Withhold both sides instead.
 #[derive(Default)]
-struct Context<'a> {
+struct Context {
     previous: Option<(usize, usize)>,
-    open: Option<&'a str>,
 }
 
-impl<'a> Context<'a> {
+impl Context {
     fn append(
         &mut self,
         pages: &mut [Page],
-        block: &'a NormalizedBlock,
+        block: &NormalizedBlock,
         bytes: Range<usize>,
         complete: bool,
-        starts_range: bool,
     ) {
         let text = &block.text[bytes.clone()];
         let detached = quote_segments::qualification(text);
@@ -127,20 +123,13 @@ impl<'a> Context<'a> {
                 pages[page].spans[index].content = Content::Incomplete;
             }
         }
-        let content = if !complete
-            || (starts_range
-                && self
-                    .open
-                    .is_some_and(|previous| quote_segments::continues(previous, text)))
-            || detached
-        {
+        let content = if !complete || detached {
             Content::Incomplete
         } else if text.chars().count() > MAX_CLAIM_CHARACTERS {
             Content::Oversize
         } else {
             Content::Exact(text.to_owned())
         };
-        self.open = (!complete).then_some(text);
         let page = pages.len() - 1;
         self.previous = Some((page, pages[page].spans.len()));
         pages[page].spans.push(Span {

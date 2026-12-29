@@ -135,55 +135,236 @@ fn prose_units(source: &str, group: Unit, retained: &[(usize, usize)]) -> Vec<Un
     group_units
 }
 
-// The list uses these boundaries before the legacy short-block shortcut
-// and packing. Keep byte offsets even for an incomplete unit.
+// Only a demonstrated break can release the first point after an unfinished
+// range. Neither casing nor the final token proves sentence independence.
 #[cfg(test)]
-pub(super) fn list_units(
-    source: &str,
-) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> + '_ {
-    let mut result = Vec::new();
-    let mut prefix = None;
-    for group in groups(source, super::MAX_CLAIM_CHARACTERS) {
-        let text = &source[group.start..group.end];
-        let values = form_values(text, false);
-        let units = if values.is_empty() {
-            prose_units(source, group, &[])
-        } else {
-            vec![Unit {
-                complete: !values.iter().any(|v| unfinished_condition(v.trim_end())),
-                ..group
-            }]
-        };
-        for unit in units {
-            if clause_heading(&source[unit.start..unit.end]) {
-                prefix.get_or_insert(unit.start);
-                continue;
-            }
-            result.push((prefix.take().unwrap_or(unit.start)..unit.end, unit.complete));
-        }
-    }
-    if let Some(start) = prefix {
-        result.push((start..source.trim_end().len(), false));
-    }
-    result.into_iter()
+pub(super) struct ListBoundaries<'a> {
+    open: bool,
+    repeated: std::collections::HashSet<(&'a str, usize)>,
 }
 
 #[cfg(test)]
-fn clause_heading(text: &str) -> bool {
-    let Some(label) = text.strip_suffix('.') else {
+impl<'a> ListBoundaries<'a> {
+    pub(super) fn new(doc: &'a super::NormalizedDocument) -> Self {
+        // Index the last printed row once per page, never an interior copy.
+        // This is evidence of a break only. Every row stays in the catalog.
+        let mut seen = std::collections::HashMap::new();
+        let mut repeated = std::collections::HashSet::new();
+        for page in &doc.pages {
+            if let Some(block) = page
+                .content
+                .iter()
+                .rev()
+                .find(|b| !b.text.trim().is_empty())
+            {
+                let text = block.text.trim_end();
+                let row = text.rsplit('\n').next().unwrap().trim_start();
+                let key = (block.block_id.as_str(), text.len() - row.len());
+                if let Some(previous) = seen.insert(row, key) {
+                    repeated.extend([previous, key]);
+                }
+            }
+        }
+        Self {
+            open: false,
+            repeated,
+        }
+    }
+
+    pub(super) fn units(
+        &mut self,
+        block: &super::NormalizedBlock,
+        range: std::ops::Range<usize>,
+        page: u32,
+    ) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> {
+        let source = &block.text[range.clone()];
+        let carry = self.open && !section_start(source.trim_start());
+        let mut result = Vec::new();
+        let mut prefix = None;
+        for group in groups(source, super::MAX_CLAIM_CHARACTERS) {
+            let text = &source[group.start..group.end];
+            let values = form_values(text, false);
+            let units = if values.is_empty() {
+                list_prose(source, group)
+            } else {
+                vec![Unit {
+                    complete: !values.iter().any(|v| unfinished_condition(v.trim_end())),
+                    ..group
+                }]
+            };
+            for mut unit in units {
+                if !(carry && result.is_empty()) && clause_heading(source, &unit, prefix) {
+                    prefix.get_or_insert(unit.start);
+                    continue;
+                }
+                unit.start = prefix.take().unwrap_or(unit.start);
+                result.push(unit);
+            }
+        }
+        if let Some(start) = prefix {
+            result.push(Unit {
+                start,
+                end: source.trim_end().len(),
+                complete: false,
+            });
+        }
+        // Record physical completion before withholding the dependent unit.
+        // A completed continuation must not poison the next range.
+        if let Some(last) = result.last() {
+            let offset = range.start + last.start;
+            self.open = !last.complete
+                && !self.repeated.contains(&(block.block_id.as_str(), offset))
+                && !separate_row(source, last, page);
+            if carry {
+                result[0].complete = false;
+            }
+        }
+        result
+            .into_iter()
+            .map(move |u| (range.start + u.start..range.start + u.end, u.complete))
+    }
+}
+
+#[cfg(test)]
+fn line_start(source: &str, offset: usize) -> bool {
+    source[..offset]
+        .trim_end_matches(|c: char| c != '\n' && c.is_whitespace())
+        .chars()
+        .next_back()
+        .is_none_or(|c| c == '\n')
+}
+
+#[cfg(test)]
+fn separate_row(source: &str, unit: &Unit, page: u32) -> bool {
+    use super::{coherent::page_furniture, eligibility};
+    let text = &source[unit.start..unit.end];
+    if !line_start(source, unit.start) || text.contains('\n') {
+        return false;
+    }
+    let bare = text
+        .strip_prefix('-')
+        .and_then(|v| v.strip_suffix('-'))
+        .unwrap_or(text)
+        .trim();
+    let label = text.trim_end_matches('_').trim_end().trim_end_matches(':');
+    bare.parse::<u32>().is_ok()
+        || page_furniture::page_number(text, page)
+        || eligibility::contact_row(text)
+        || text.ends_with("___") && (label.is_empty() || eligibility::heading_title(label, 1))
+        || (text.ends_with(':')
+            && !label.contains(char::is_whitespace)
+            && eligibility::heading_title(label, 1))
+        || printed_label(text)
+}
+
+#[cfg(test)]
+fn printed_label(text: &str) -> bool {
+    text.split_whitespace()
+        .all(|word| word.chars().all(char::is_uppercase))
+        && super::eligibility::heading_title(text, 1)
+}
+
+#[cfg(test)]
+fn numbered_title(label: &str) -> bool {
+    let words = label
+        .replace(['-', '–', '—', '/', '&'], " ")
+        .replace(['\'', '’'], "");
+    super::eligibility::heading_title(&words, 1)
+}
+
+// Return the remainder after a printed ordinal. Bare amounts and dates
+// never start a clause merely because the first token is numeric.
+#[cfg(test)]
+fn after_marker(text: &str) -> Option<&str> {
+    use super::coherent::whole_clauses::{article_ordinal, decimal_marker};
+    let section = text
+        .split_once(char::is_whitespace)
+        .filter(|(name, _)| name.eq_ignore_ascii_case("section"))
+        .map(|(_, s)| s)
+        .or_else(|| text.strip_prefix('§'));
+    let text = section.unwrap_or(text).trim_start();
+    let (raw, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let rest = rest.trim_start();
+    let marker = raw
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| raw.strip_suffix(['.', ')']));
+    if marker.is_none() && section.is_none() {
+        // A bare decimal needs a title, not just a following capital letter.
+        let title = rest.split(['.', ':', '\n']).next().unwrap_or("");
+        if !raw.contains('.') || !numbered_title(title) {
+            return None;
+        }
+    }
+    let number = marker.unwrap_or(raw);
+    (decimal_marker(number).is_some()
+        || matches!(number.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z'])
+        || article_ordinal(&number.to_ascii_uppercase()).is_some())
+    .then_some(rest)
+}
+
+#[cfg(test)]
+fn section_start(text: &str) -> bool {
+    let line = text.lines().next().unwrap_or("");
+    after_marker(text).is_some()
+        || line
+            .split_once(':')
+            .is_some_and(|(label, _)| printed_label(label))
+        || text.split_once('\n').is_some_and(|(line, _)| {
+            super::eligibility::heading_title(line.trim_end().trim_end_matches(['.', ':']), 1)
+        })
+}
+
+// Unicode sentence boundaries can include a following lowercase ordinal
+// in the preceding sentence. Offer the same sentence owner a boundary
+// immediately before a confirmed marker, retaining abbreviation protection.
+#[cfg(test)]
+fn list_prose(source: &str, group: Unit) -> Vec<Unit> {
+    let mut units = Vec::new();
+    let mut start = group.start;
+    for (offset, _) in source[group.start..group.end].match_indices(['.', '?', '!']) {
+        let end = group.start + offset + 1;
+        let rest = &source[end..group.end];
+        if rest.starts_with(char::is_whitespace)
+            && after_marker(rest.trim_start()).is_some()
+            && analysis_sentence_boundary(source, start, end, group.end, false)
+        {
+            units.extend(prose_units(
+                source,
+                Unit {
+                    start,
+                    end,
+                    complete: true,
+                },
+                &[],
+            ));
+            start = group.end - rest.trim_start().len();
+        }
+    }
+    units.extend(prose_units(source, Unit { start, ..group }, &[]));
+    units
+}
+
+#[cfg(test)]
+fn clause_heading(source: &str, unit: &Unit, prefix: Option<usize>) -> bool {
+    let text = &source[unit.start..unit.end];
+    let rest = after_marker(text);
+    let title = rest.unwrap_or(text);
+    if title.is_empty() {
+        return true;
+    }
+    let Some(label) = title.strip_suffix('.') else {
         return false;
     };
-    let (first, rest) = label.split_once(char::is_whitespace).unwrap_or((label, ""));
-    let title = if first
-        .trim_end_matches('.')
-        .split('.')
-        .all(|n| n.parse::<u32>().is_ok())
-    {
-        rest.trim()
+    // Only a bare marker licenses a title in the next sentence. Once the
+    // title is present, a short answer is the governed point.
+    let numbered =
+        prefix.is_some_and(|start| after_marker(source[start..unit.start].trim_end()) == Some(""));
+    if numbered || rest.is_some() {
+        numbered_title(label)
     } else {
-        label
-    };
-    title.is_empty() || super::eligibility::heading_title(title, 1)
+        line_start(source, unit.start) && super::eligibility::heading_title(label, 1)
+    }
 }
 
 // A field value may be a scalar without punctuation. A governing clause
@@ -206,18 +387,6 @@ fn unfinished_condition(text: &str) -> bool {
         || words
             .iter()
             .any(|w| matches!(*w, "if" | "when" | "must" | "shall"))
-}
-
-#[cfg(test)]
-pub(super) fn continues(previous: &str, next: &str) -> bool {
-    // An unfinished range alone (e.g. a footer or signature) is insufficient
-    // evidence that the next independently capitalized sentence depends on it.
-    let tail = previous.trim_end_matches(':');
-    if !tail.contains(char::is_whitespace) && super::eligibility::heading_title(tail, 1) {
-        return false;
-    }
-    unfinished_condition(previous)
-        || previous.ends_with(char::is_alphabetic) && next.starts_with(char::is_lowercase)
 }
 
 fn retained_prose_ranges(source: &str) -> Vec<(usize, usize)> {

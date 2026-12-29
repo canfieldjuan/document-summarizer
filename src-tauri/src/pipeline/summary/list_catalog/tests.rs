@@ -590,3 +590,179 @@ fn review_interior_credit_is_not_a_page_edge() {
         .iter()
         .all(|p| removed(p) == 0));
 }
+
+#[test]
+fn second_review_broken_sentences_never_become_independent_quotes() {
+    let mut admitted = Vec::new();
+    for (before, after) in [
+        ("The seller will not be", "Liable for delay."),
+        ("The cap in Section 4.2", "does not apply to injury."),
+        ("Payment is due within 30", "days of receipt."),
+        (
+            "The nonrefundable deposit is",
+            "$500 and is due at signing.",
+        ),
+        (
+            "Send every cancellation notice to",
+            "Acme Supply within ten days.",
+        ),
+        ("Payment is due on", "June 1 of each year."),
+        ("We reimburse 50%", "of travel expenses."),
+        (
+            "The agent (including affiliates)",
+            "is bound by the agreement.",
+        ),
+        ("Payment is due within", "30 days after signing."),
+        ("The price is", "3.25 percent of the total."),
+        ("The amount is", "30 Dollars."),
+        ("The seller will not be", "Liable."),
+        ("The account number is 555-0100", "and must be supplied."),
+    ] {
+        let tail = format!("{after} Notices are due Monday.");
+        let doc = build(&[before, &tail]);
+        if quotes(&doc.pages[1]) != ["Notices are due Monday."] {
+            admitted.push((before, quotes(&doc.pages[1]).join(" | ")));
+        }
+    }
+    assert_eq!(admitted, Vec::<(&str, String)>::new());
+}
+
+#[test]
+fn second_review_positive_breaks_preserve_the_next_point() {
+    for footer in [
+        "- 1 -",
+        "Page 1 of 2",
+        "Signature __________",
+        "COPY",
+        "Example 555-0100",
+        "Office help@example.org",
+    ] {
+        let doc = build(&[&format!("Payment applies.\n{footer}"), "provide notice."]);
+        assert_eq!(quotes(&doc.pages[1]), ["provide notice."], "{footer}");
+    }
+    for next in [
+        "4. Fees apply.",
+        "(b) Payment applies.",
+        "Section 3. Term. Fees apply.",
+        "TERMS AND CONDITIONS\nFees apply.",
+    ] {
+        assert_eq!(
+            quotes(&build(&["The previous text is", next]).pages[1]),
+            [next]
+        );
+    }
+}
+
+#[test]
+fn second_review_same_edge_only_and_never_delete_on_repetition() {
+    let footer = "Printed for internal circulation";
+    let end = format!("Terms apply.\n{footer}");
+    let doc = build(&[&end, "Fees apply.", &end]);
+    assert_eq!(quotes(&doc.pages[1]), ["Fees apply."]);
+    assert_eq!(removed(&doc.pages[0]), 0);
+    let front = format!("{footer}\nTerms apply.");
+    let doc = build(&[&end, "Fees apply.", &front]);
+    assert!(quotes(&doc.pages[1]).is_empty());
+}
+
+#[test]
+fn second_review_clause_markers_belong_to_the_following_point() {
+    let mut wrong = Vec::new();
+    for label in [
+        "4. Fees & Costs.",
+        "5. Buyer's Duties.",
+        "6. Non-Payment.",
+        "(b) Term.",
+        "iv. Term.",
+        "A. Term.",
+        "Section 3. Term.",
+        "IV. Term.",
+        "(iv) Term.",
+        "3.2. Term.",
+    ] {
+        let point = format!("{label} Service ends tomorrow.");
+        let source = format!("Payment is due Friday. {point} Notices are due Monday.");
+        let doc = build(&[&source]);
+        if quotes(&doc.pages[0]) != ["Payment is due Friday.", &point, "Notices are due Monday."] {
+            wrong.push((label, quotes(&doc.pages[0]).join(" | ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn second_review_inline_answers_are_not_headings() {
+    for heading in ["Term.", "4. Term.", "(b) Term."] {
+        let answer = format!("{heading} Yes.");
+        let source = format!("{answer} Is it refundable?");
+        assert_eq!(
+            quotes(&build(&[&source]).pages[0]),
+            [&answer, "Is it refundable?"]
+        );
+    }
+    let doc = build(&["Is a deposit due? Yes. Is it refundable?"]);
+    assert_eq!(
+        quotes(&doc.pages[0]),
+        ["Is a deposit due?", "Yes.", "Is it refundable?"]
+    );
+    assert_eq!(
+        quotes(&build(&["Work begins.\nTerm. Service ends tomorrow."]).pages[0]),
+        ["Work begins.", "Term. Service ends tomorrow."]
+    );
+}
+
+#[test]
+fn second_review_breaks_require_structural_evidence() {
+    let mut wrong = Vec::new();
+    for (before, after, independent) in [
+        ("Subject to:", "Prior written consent.", false),
+        ("The price is", "3.25 Dollars per unit.", false),
+        ("The customer will", "Acknowledge the invoice.", false),
+        (
+            "Terms to follow",
+            "PAYMENT TERMS: Payment is due tomorrow.",
+            true,
+        ),
+        ("The terms continue", "§ 7. Limits. No fees apply.", true),
+        ("The order is", "Acme Supply within ten days.", false),
+        ("The buyer shall call 555-0100", "before delivery.", false),
+        ("Account 555-0100 remains", "on file.", false),
+        ("Office help@example.org remains", "on file.", false),
+        ("Account 123", "is overdue.", false),
+        ("Account 123 456", "is overdue.", false),
+        ("Terms apply. 30", "days remain.", false),
+        ("ALPHA\nBETA", "will guarantee payment.", false),
+        ("The amount is ___", "per month.", false),
+        ("Acme", "will guarantee payment.", false),
+        ("Acme Supply", "will guarantee payment.", false),
+        ("SUPPLIER SHALL", "provide notice.", false),
+        ("unless:", "Prior notice is given.", false),
+        ("The amount is", "30 Dollars.", false),
+        ("The order ships", "to the buyer\nwithin ten days.", false),
+        (
+            "The draft ends here",
+            "3.2 Payment Terms. Payment is due tomorrow.",
+            true,
+        ),
+    ] {
+        let doc = build(&[before, after]);
+        if !quotes(&doc.pages[1])
+            .into_iter()
+            .eq(independent.then_some(after))
+        {
+            wrong.push((before, after, quotes(&doc.pages[1]).join(" | ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn second_review_clause_markers_must_follow_a_sentence_boundary() {
+    for sentence in [
+        "The cost schedule refers to Sec. (b) of the agreement.",
+        "Consult Dr. A. Smith before signing.",
+        "The reference is Plan.B. in the appendix.",
+    ] {
+        assert_eq!(quotes(&build(&[sentence]).pages[0]), [sentence]);
+    }
+}

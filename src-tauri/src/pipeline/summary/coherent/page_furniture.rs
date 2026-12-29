@@ -79,7 +79,7 @@ fn operative(text: &str) -> bool {
         })
 }
 
-fn page_number(text: &str, page: u32) -> bool {
+pub(in crate::pipeline::summary) fn page_number(text: &str, page: u32) -> bool {
     counter_shape(text, page, None).is_some()
 }
 
