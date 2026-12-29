@@ -25,33 +25,13 @@ pub(super) fn segment(source: &str) -> AnalysisQuoteSegmentation {
         };
     }
 
-    let mut groups: Vec<Unit> = Vec::new();
-    for (start, end) in paragraphs(source) {
-        if let Some(previous) = groups.last_mut() {
-            let before = &source[previous.start..previous.end];
-            let next = &source[start..end];
-            let bounded_form = form_group(next)
-                && !before.ends_with([':', ';', ',', '-'])
-                && next.chars().count() <= MAX_ANALYSIS_QUOTE_CHARACTERS;
-            if lead_in(before) && !bounded_form || qualification(next) {
-                previous.end = end;
-                continue;
-            }
-        }
-        groups.push(Unit {
-            start,
-            end,
-            complete: true,
-        });
-    }
-
     let mut units = Vec::new();
-    for group in groups {
+    for group in groups(source, MAX_ANALYSIS_QUOTE_CHARACTERS) {
         let text = &source[group.start..group.end];
         // Multiple physical field rows establish an indivisible form layout.
         // A single field may instead be colon-prefixed prose: preserve it whole
         // when bounded, but let oversized prose use the sentence policy below.
-        let fields = form_field_count(text);
+        let fields = form_field_count(text, true);
         if fields > 1
             || text.chars().count() <= MAX_ANALYSIS_QUOTE_CHARACTERS
                 && (fields > 0
@@ -61,43 +41,7 @@ pub(super) fn segment(source: &str) -> AnalysisQuoteSegmentation {
             continue;
         }
         let retained = retained_prose_ranges(text);
-        let mut start = group.start;
-        let mut group_units: Vec<Unit> = Vec::new();
-        for (offset, sentence) in text.split_sentence_bound_indices() {
-            let end = group.start + offset + sentence.len();
-            let relative_end = text[..offset + sentence.len()].trim_end().len();
-            if !analysis_sentence_boundary(source, start, end, group.end, false)
-                || retained
-                    .iter()
-                    .any(|&(begin, finish)| begin < relative_end && relative_end < finish)
-            {
-                continue;
-            }
-            let unit = trimmed_unit(source, start, end, true);
-            if let Some(previous) = group_units.last_mut() {
-                if qualification(&source[unit.start..unit.end]) {
-                    previous.end = unit.end;
-                    start = end;
-                    continue;
-                }
-            }
-            group_units.push(unit);
-            start = end;
-        }
-        if !source[start..group.end].trim().is_empty() {
-            let tail = trimmed_unit(source, start, group.end, false);
-            if let Some(previous) = group_units.last_mut() {
-                if qualification(&source[tail.start..tail.end]) {
-                    previous.end = tail.end;
-                    previous.complete = false;
-                } else {
-                    group_units.push(tail);
-                }
-            } else {
-                group_units.push(tail);
-            }
-        }
-        units.extend(group_units);
+        units.extend(prose_units(source, group, &retained));
     }
 
     let mut result = AnalysisQuoteSegmentation {
@@ -124,6 +68,90 @@ pub(super) fn segment(source: &str) -> AnalysisQuoteSegmentation {
     }
     flush(source, &mut packed, &mut result.segments);
     result
+}
+
+fn groups(source: &str, form_limit: usize) -> Vec<Unit> {
+    let mut groups: Vec<Unit> = Vec::new();
+    for (start, end) in paragraphs(source) {
+        if let Some(previous) = groups.last_mut() {
+            let before = &source[previous.start..previous.end];
+            let next = &source[start..end];
+            let bounded_form = form_group(next)
+                && !before.ends_with([':', ';', ',', '-'])
+                && next.chars().count() <= form_limit;
+            if lead_in(before) && !bounded_form || qualification(next) {
+                previous.end = end;
+                continue;
+            }
+        }
+        groups.push(Unit {
+            start,
+            end,
+            complete: true,
+        });
+    }
+
+    groups
+}
+
+fn prose_units(source: &str, group: Unit, retained: &[(usize, usize)]) -> Vec<Unit> {
+    let text = &source[group.start..group.end];
+    let mut start = group.start;
+    let mut group_units: Vec<Unit> = Vec::new();
+    for (offset, sentence) in text.split_sentence_bound_indices() {
+        let end = group.start + offset + sentence.len();
+        let relative_end = text[..offset + sentence.len()].trim_end().len();
+        if !analysis_sentence_boundary(source, start, end, group.end, false)
+            || retained
+                .iter()
+                .any(|&(begin, finish)| begin < relative_end && relative_end < finish)
+        {
+            continue;
+        }
+        let unit = trimmed_unit(source, start, end, true);
+        if let Some(previous) = group_units.last_mut() {
+            if qualification(&source[unit.start..unit.end]) {
+                previous.end = unit.end;
+                start = end;
+                continue;
+            }
+        }
+        group_units.push(unit);
+        start = end;
+    }
+    if !source[start..group.end].trim().is_empty() {
+        let tail = trimmed_unit(source, start, group.end, false);
+        if let Some(previous) = group_units.last_mut() {
+            if qualification(&source[tail.start..tail.end]) {
+                previous.end = tail.end;
+                previous.complete = false;
+            } else {
+                group_units.push(tail);
+            }
+        } else {
+            group_units.push(tail);
+        }
+    }
+    group_units
+}
+
+// The list uses these boundaries before the legacy short-block shortcut
+// and packing. Keep byte offsets even for an incomplete unit.
+#[cfg(test)]
+pub(super) fn list_units(
+    source: &str,
+) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> + '_ {
+    groups(source, super::MAX_CLAIM_CHARACTERS)
+        .into_iter()
+        .flat_map(move |group| {
+            let text = &source[group.start..group.end];
+            if form_field_count(text, false) > 0 {
+                vec![group]
+            } else {
+                prose_units(source, group, &[])
+            }
+        })
+        .map(|unit| (unit.start..unit.end, unit.complete))
 }
 
 fn retained_prose_ranges(source: &str) -> Vec<(usize, usize)> {
@@ -173,10 +201,10 @@ fn paragraphs(source: &str) -> Vec<(usize, usize)> {
 }
 
 fn form_group(text: &str) -> bool {
-    form_field_count(text) > 0
+    form_field_count(text, true) > 0
 }
 
-fn form_field_count(text: &str) -> usize {
+fn form_field_count(text: &str, keep_bounded: bool) -> usize {
     // A field group starts with a label/value row, optionally under headings.
     // Wrapped value lines do not establish additional fields. A later label
     // cannot reclassify ordinary preceding prose as a form.
@@ -193,7 +221,7 @@ fn form_field_count(text: &str) -> usize {
 
     // Bounded layouts already fit without detaching any values. Only decide
     // prose versus indivisible form when the group needs a splitting decision.
-    if text.chars().count() <= MAX_ANALYSIS_QUOTE_CHARACTERS {
+    if keep_bounded && text.chars().count() <= MAX_ANALYSIS_QUOTE_CHARACTERS {
         return fields.len();
     }
 

@@ -1,10 +1,15 @@
 //! Page furniture is excluded as original byte ranges, before quote packing.
 use super::*;
 
+#[cfg(test)]
+mod list_v1;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::pipeline::summary) enum Policy {
     Original,
     RunningMetadata,
+    #[cfg(test)]
+    ListV1,
 }
 
 pub(in crate::pipeline::summary) struct Furniture {
@@ -360,6 +365,10 @@ impl Furniture {
         document: &NormalizedDocument,
         policy: Policy,
     ) -> Self {
+        #[cfg(test)]
+        if policy == Policy::ListV1 {
+            return Self::from_candidates(document, policy, list_v1::candidates(document));
+        }
         let mut candidates = if policy == Policy::RunningMetadata {
             metadata_candidates(document)
         } else {
@@ -448,6 +457,14 @@ impl Furniture {
                 }
             }
         }
+        Self::from_candidates(document, policy, candidates)
+    }
+
+    fn from_candidates(
+        document: &NormalizedDocument,
+        policy: Policy,
+        candidates: Vec<Candidate>,
+    ) -> Self {
         let mut pages: HashMap<&str, HashSet<u32>> = HashMap::new();
         for candidate in &candidates {
             if let Some(key) = &candidate.key {
