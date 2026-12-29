@@ -1,4 +1,4 @@
-//! Deterministic recovery of decoder-clipped General units. No generation calls.
+//! Deterministic recovery of incomplete General units. No generation calls.
 use super::*;
 
 pub(super) const TRIMMED: &str = "COHERENT_SUMMARY_UNIT_TRIMMED";
@@ -17,10 +17,9 @@ pub(super) fn was_trimmed(claim: &CitedClaim, warnings: &[PipelineWarning]) -> b
 }
 
 fn clipped(text: &str, ceiling: usize) -> bool {
-    ceiling > 0
-        && text.chars().count() == ceiling
+    !text.is_empty()
         && text.trim_start() == text
-        && !text.trim_end().is_empty()
+        && text.chars().count() <= ceiling
         && !pages::completion_valid(text)
 }
 
@@ -110,21 +109,25 @@ pub(super) fn recover(
     if retained.is_empty() {
         return Err(clipped_unit_response());
     }
-    let response =
-        serde_json::to_string(&RawResponse { units: retained }).map_err(|_| invalid_response())?;
-    let (claims, evidence) = parse_response_with_limits(
+    let ParsedUnits {
+        claims,
+        evidence,
+        kept_positions,
+    } = parse_units_with_limits(
         SummaryProfile::General,
-        &response,
+        RawResponse { units: retained },
         document_id,
         catalog,
         maximum_units,
         maximum_characters,
     )?;
-    let mut warnings = trimmed_positions
-        .into_iter()
-        .map(|position| PipelineWarning {
+    let mut warnings = claims
+        .iter()
+        .zip(kept_positions)
+        .filter(|(_, position)| trimmed_positions.contains(position))
+        .map(|(claim, _)| PipelineWarning {
             code: TRIMMED.into(),
-            message: trimmed_message(&claims[position].claim_id),
+            message: trimmed_message(&claim.claim_id),
             stage: Some(PipelineStage::Synthesize),
         })
         .collect::<Vec<_>>();
@@ -412,16 +415,21 @@ mod tests {
     }
 
     #[test]
-    fn only_admitted_ceiling_is_recoverable() {
+    fn incomplete_fields_within_the_admitted_bound_are_recoverable() {
         for ceiling in [40, 1_200] {
             for length in [ceiling - 1, ceiling, ceiling + 1] {
-                assert_eq!(clipped(&"x".repeat(length), ceiling), length == ceiling);
+                assert_eq!(clipped(&"x".repeat(length), ceiling), length <= ceiling);
                 assert!(!clipped(&format!("{}.", "x".repeat(length - 1)), ceiling));
             }
+            for text in ["", "  ", " Leading", "Already complete.", "記！"] {
+                assert!(!clipped(text, ceiling));
+            }
+            assert!(clipped("x", ceiling));
             assert!(clipped(&format!("{} ", "x".repeat(ceiling - 1)), ceiling));
             assert!(!clipped(&format!(" {}", "x".repeat(ceiling - 1)), ceiling));
             assert!(clipped(&"記".repeat(ceiling), ceiling));
         }
         assert!(!clipped("", 0));
+        assert!(!clipped("x", 0));
     }
 }
