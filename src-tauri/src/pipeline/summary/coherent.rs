@@ -6824,6 +6824,48 @@ fn parse_response_with_limits(
     maximum_characters: usize,
 ) -> Result<(Vec<CitedClaim>, Vec<EvidenceItem>), PipelineFailure> {
     let raw: RawResponse = serde_json::from_str(response).map_err(|_| invalid_response())?;
+    let parsed = parse_units_with_limits(
+        profile,
+        raw,
+        document_id,
+        catalog,
+        maximum_units,
+        maximum_characters,
+    )?;
+    Ok((parsed.claims, parsed.evidence))
+}
+
+struct ParsedUnits {
+    claims: Vec<CitedClaim>,
+    evidence: Vec<EvidenceItem>,
+    // Source position in the input to this parse, before duplicate removal.
+    kept_positions: Vec<usize>,
+}
+
+#[derive(Default)]
+struct ParagraphSignatures(HashSet<(String, Vec<String>)>);
+
+impl ParagraphSignatures {
+    fn first(&mut self, text: &str, evidence_ids: &[String]) -> bool {
+        self.0.insert((text.to_owned(), evidence_ids.to_vec()))
+    }
+
+    // Window and framing repairs validate the siblings one at a time.
+    fn distinct_siblings(mut claims: Vec<CitedClaim>) -> Vec<CitedClaim> {
+        let mut seen = Self::default();
+        claims.retain(|claim| seen.first(&claim.text, &claim.evidence_ids));
+        claims
+    }
+}
+
+fn parse_units_with_limits(
+    profile: SummaryProfile,
+    raw: RawResponse,
+    document_id: &str,
+    catalog: &SourceCatalog,
+    maximum_units: usize,
+    maximum_characters: usize,
+) -> Result<ParsedUnits, PipelineFailure> {
     if raw.units.is_empty() || raw.units.len() > maximum_units {
         return Err(invalid_response());
     }
@@ -6833,11 +6875,12 @@ fn parse_response_with_limits(
         .enumerate()
         .map(|(index, candidate)| (candidate.request_id.as_str(), (index, candidate)))
         .collect::<HashMap<_, _>>();
-    let mut signatures = HashSet::new();
+    let mut signatures = ParagraphSignatures::default();
+    let mut kept_positions = Vec::with_capacity(raw.units.len());
     let mut referenced = HashSet::new();
     let mut validated = Vec::with_capacity(raw.units.len());
     let windowed_general = is_windowed_general_catalog(profile, catalog);
-    for unit in raw.units {
+    for (position, unit) in raw.units.into_iter().enumerate() {
         let text_is_canonical = canonical_bounded_text(&unit.text, maximum_characters);
         let text_is_complete = pages::completion_valid(&unit.text);
         let clipped_source_ids = unit.source_ids.iter().collect::<HashSet<_>>();
@@ -6913,9 +6956,13 @@ fn parse_response_with_limits(
                 .render_claim(unit.text),
             _ => return Err(mixed_source_framing_response()),
         };
-        if !signatures.insert((text.clone(), evidence_ids.clone())) {
+        if !signatures.first(&text, &evidence_ids) {
+            if profile == SummaryProfile::General {
+                continue;
+            }
             return Err(invalid_response());
         }
+        kept_positions.push(position);
         validated.push(ValidatedClaim { text, evidence_ids });
     }
     if profile == SummaryProfile::Contract {
@@ -6928,7 +6975,11 @@ fn parse_response_with_limits(
         .filter(|candidate| referenced.contains(&candidate.evidence.evidence_id))
         .map(|candidate| candidate.evidence.clone())
         .collect::<Vec<_>>();
-    Ok((summary_claims, synthesis_evidence))
+    Ok(ParsedUnits {
+        claims: summary_claims,
+        evidence: synthesis_evidence,
+        kept_positions,
+    })
 }
 
 fn mixed_source_framing_response() -> PipelineFailure {
@@ -7065,7 +7116,7 @@ fn parse_window_repair_requirements(
         return Err(window_mixed_response());
     }
     Ok(WindowRepairRequirements {
-        preserved_claims: retained,
+        preserved_claims: ParagraphSignatures::distinct_siblings(retained),
         repairable_unit_evidence_ids,
     })
 }
@@ -7126,7 +7177,7 @@ fn parse_response_without_mixed_source_framing_units(
         return Err(mixed_source_framing_response());
     }
     Ok(SourceFramingRepairRequirements {
-        preserved_claims: retained,
+        preserved_claims: ParagraphSignatures::distinct_siblings(retained),
         mixed_unit_evidence_ids,
     })
 }
@@ -9418,6 +9469,277 @@ mod tests {
         }
         fn context_tokens(&self, _: PipelineStage) -> u32 {
             32_768
+        }
+    }
+
+    fn recovery_draft(
+        units: Vec<Value>,
+        windowed: bool,
+        ceiling: usize,
+    ) -> Result<GeneratedSummaryContent, PipelineFailure> {
+        let mut sources = reduced_ceiling_catalog();
+        if !windowed {
+            for source in &mut sources.candidates {
+                source.selection_window = None;
+            }
+        }
+        let profile = SummaryProfile::General;
+        let (prompt, mut schema) = prompt_and_schema(profile, &sources).unwrap();
+        schema["properties"]["units"]["items"]["properties"]["text"]["maxLength"] = json!(ceiling);
+        let runtime = TrimReplayRuntime {
+            text: json!({"units": units}).to_string(),
+            requests: Mutex::new(Vec::new()),
+        };
+        let result = generate_summary_with_validation_repair(
+            profile,
+            &runtime,
+            "doc",
+            &sources,
+            prompt,
+            schema,
+            usize::MAX,
+            0,
+            17,
+            &UNCONTROLLED_EXECUTION,
+        );
+        let requests = runtime.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(budget::maximum_characters(&requests[0]).unwrap(), ceiling);
+        result
+    }
+
+    #[test]
+    fn general_recovery_retains_first_final_pair_only() {
+        let unit = json!({"text":"The gate opens at midnight.","source_ids":["s2","s1"]});
+        let reversed = json!({"text":unit["text"],"source_ids":["s1","s2"]});
+        let different = json!({"text":unit["text"],"source_ids":["s3"]});
+        let case = json!({"text":"The Gate opens at midnight.","source_ids":["s2","s1"]});
+        for windowed in [false, true] {
+            let distinct = vec![unit.clone(), different.clone(), case.clone()];
+            let control = recovery_draft(distinct.clone(), windowed, 1200).unwrap();
+            assert_eq!(control.claims.len(), 3);
+            assert_eq!(control.claims[0].evidence_ids, ["evidence-1", "evidence-2"]);
+            let mut repeated = distinct;
+            repeated.insert(1, unit.clone());
+            repeated.push(reversed.clone());
+            let draft = recovery_draft(repeated, windowed, 1200).unwrap();
+            assert_eq!(draft.claims, control.claims);
+            assert_eq!(draft.evidence, control.evidence);
+            assert!(draft.trim_warnings.is_empty());
+            assert_eq!(
+                recovery_draft(vec![unit.clone(); 8], windowed, 1200)
+                    .unwrap()
+                    .claims
+                    .len(),
+                1
+            );
+            assert!(recovery_draft(vec![unit.clone(); 9], windowed, 1200).is_err());
+        }
+        for profile in [SummaryProfile::Story, SummaryProfile::Contract] {
+            let response = json!({"units":[unit,reversed]}).to_string();
+            assert_eq!(
+                parse_response(profile, &response, "doc", &reduced_ceiling_catalog())
+                    .unwrap_err()
+                    .code,
+                "MODEL_SUMMARY_RESPONSE_INVALID"
+            );
+        }
+    }
+
+    #[test]
+    fn general_recovery_trims_under_limit_without_an_exact_limit_sibling() {
+        let prefix = "The gate opens at midnight.";
+        for windowed in [false, true] {
+            for cap in [64, 1200] {
+                for n in [cap - 1, cap, cap + 1] {
+                    for complete in [false, true] {
+                        let text = if complete {
+                            format!("{}.", "記".repeat(n - 1))
+                        } else {
+                            format!("{prefix} Next {} ", "記".repeat(n - prefix.len() - 7))
+                        };
+                        assert_eq!(text.chars().count(), n);
+                        let result = recovery_draft(
+                            vec![json!({"text":text,"source_ids":["s1"]})],
+                            windowed,
+                            cap,
+                        );
+                        if n > cap {
+                            assert!(result.is_err());
+                        } else {
+                            let draft = result.unwrap();
+                            assert_eq!(
+                                draft.claims[0].text,
+                                if complete { text.as_str() } else { prefix }
+                            );
+                            assert_eq!(
+                                trim::was_trimmed(&draft.claims[0], &draft.trim_warnings),
+                                !complete
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn general_recovery_mixed_cuts_keep_warning_on_surviving_claim() {
+        let gate = "The gate opens at midnight.";
+        let bus = "The bus leaves in the afternoon.";
+        let cut =
+            |prefix: &str, n: usize| format!("{prefix} Next {}", "x".repeat(n - prefix.len() - 6));
+        let a = json!({"text":gate,"source_ids":["s1"]});
+        let b = json!({"text":bus,"source_ids":["s2"]});
+        let long = json!({"text":cut(gate,1200),"source_ids":["s1"]});
+        let short = json!({"text":cut(gate,1197),"source_ids":["s1"]});
+        let second = json!({"text":cut(bus,1194),"source_ids":["s2"]});
+        let control = recovery_draft(vec![a.clone(), b.clone()], true, 1200).unwrap();
+        for (units, expected) in [
+            (vec![long.clone(), short.clone(), b.clone()], vec![0]),
+            (vec![short.clone(), b.clone(), long.clone()], vec![0]),
+            (vec![long.clone(), a.clone(), b.clone()], vec![0]),
+            (vec![a.clone(), long.clone(), b.clone()], vec![]),
+            (vec![a.clone(), a.clone(), second.clone()], vec![1]),
+            (vec![a.clone(), second.clone(), short.clone()], vec![1]),
+            (vec![long, short, second], vec![0, 1]),
+        ] {
+            let draft = recovery_draft(units, true, 1200).unwrap();
+            assert_eq!(draft.claims, control.claims);
+            assert_eq!(draft.evidence, control.evidence);
+            assert_eq!(draft.trim_warnings.len(), expected.len());
+            for (i, claim) in draft.claims.iter().enumerate() {
+                assert_eq!(
+                    trim::was_trimmed(claim, &draft.trim_warnings),
+                    expected.contains(&i)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn general_recovery_checks_raw_units_before_discarding_text() {
+        let good = json!({"text":"The gate opens at midnight.","source_ids":["s1"]});
+        let incomplete = "The gate opens at midnight. Visitors must br";
+        for invalid in [
+            json!({"text":incomplete,"source_ids":[]}),
+            json!({"text":incomplete,"source_ids":["s1","s1"]}),
+            json!({"text":incomplete,"source_ids":["s1","unoffered"]}),
+            json!({"text":"No safe prefix","source_ids":["s1","s3"]}),
+            json!({"text":incomplete}),
+            json!({"text":incomplete,"source_ids":["s1"],"extra":false}),
+            json!({"text":"","source_ids":["s1"]}),
+            json!({"text":"  ","source_ids":["s1"]}),
+            json!({"text":format!(" {incomplete}"),"source_ids":["s1"]}),
+            json!({"text":format!("{incomplete}{}","x".repeat(1200)),"source_ids":["s1"]}),
+        ] {
+            let cut = json!({"text":incomplete,"source_ids":["s1"]});
+            assert!(recovery_draft(vec![good.clone(), cut, invalid], true, 1200).is_err());
+        }
+        for tail in [
+            "The gate opens at noon. Visitors must br",
+            "The gate opens at midnight. Unless the road",
+            "No safe prefix",
+        ] {
+            let bad = json!({"text":tail,"source_ids":["s2"]});
+            let draft = recovery_draft(vec![bad.clone(), good.clone()], true, 1200).unwrap();
+            assert_eq!(draft.claims.len(), 1);
+            assert_eq!(draft.claims[0].text, "The gate opens at midnight.");
+            assert_eq!(draft.evidence.len(), 1);
+            assert_eq!(draft.evidence[0].evidence_id, "evidence-1");
+            assert_eq!(draft.trim_warnings.len(), 1);
+            assert_eq!(
+                draft.trim_warnings[0].code,
+                CLIPPED_UNIT_WITHHELD_WARNING_CODE
+            );
+            assert_eq!(
+                recovery_draft(vec![bad], true, 1200).unwrap_err().code,
+                UNIT_CLIPPED_RESPONSE_CODE
+            );
+        }
+        let safe = recovery_draft(
+            vec![json!({"text":incomplete,"source_ids":["s1"]})],
+            true,
+            1200,
+        )
+        .unwrap();
+        assert_eq!(safe.claims[0].text, "The gate opens at midnight.");
+        assert!(trim::was_trimmed(&safe.claims[0], &safe.trim_warnings));
+    }
+
+    #[test]
+    fn general_recovery_sibling_requirements_keep_one_copy() {
+        let mut catalog = reduced_ceiling_catalog();
+        let sibling = json!({"text":"The gate opens at midnight.","source_ids":["s1"]});
+        let mixed = |ids: [&str; 2]| {
+            json!({"units":[sibling,{"text":"The bus leaves in the afternoon.","source_ids":ids},sibling]}).to_string()
+        };
+        let window = parse_window_repair_requirements(
+            SummaryProfile::General,
+            &mixed(["s3", "s5"]),
+            "doc",
+            &catalog,
+            8,
+            1200,
+        )
+        .unwrap();
+        assert_eq!(window.preserved_claims.len(), 1);
+        catalog.candidates[2].source_framing = Some(SourceFraming::Risk);
+        let framing = parse_response_without_mixed_source_framing_units(
+            SummaryProfile::General,
+            &mixed(["s3", "s4"]),
+            "doc",
+            &catalog,
+            8,
+            1200,
+        )
+        .unwrap();
+        assert_eq!(framing.preserved_claims.len(), 1);
+        assert_eq!(window.preserved_claims, framing.preserved_claims);
+
+        // Separate singleton parses must keep both distinct pairs in order,
+        // including a shared sentence supported by a different source.
+        let other = json!({"text":sibling["text"],"source_ids":["s2"]});
+        for (ids, windowed) in [(["s3", "s5"], true), (["s3", "s4"], false)] {
+            let response = json!({"units":[
+                sibling, {"text":"The bus leaves in the afternoon.","source_ids":ids},
+                other, sibling, other
+            ]})
+            .to_string();
+            let required = if windowed {
+                parse_window_repair_requirements(
+                    SummaryProfile::General,
+                    &response,
+                    "doc",
+                    &catalog,
+                    8,
+                    1200,
+                )
+                .unwrap()
+                .preserved_claims
+            } else {
+                parse_response_without_mixed_source_framing_units(
+                    SummaryProfile::General,
+                    &response,
+                    "doc",
+                    &catalog,
+                    8,
+                    1200,
+                )
+                .unwrap()
+                .preserved_claims
+            };
+            let (mut candidate, _) = parse_response(
+                SummaryProfile::General,
+                &json!({"units":[sibling, other]}).to_string(),
+                "doc",
+                &catalog,
+            )
+            .unwrap();
+            assert_eq!(required.len(), 2);
+            assert!(preserved_claim_positions(&candidate, &required).is_some());
+            candidate.reverse();
+            assert!(preserved_claim_positions(&candidate, &required).is_none());
         }
     }
 
