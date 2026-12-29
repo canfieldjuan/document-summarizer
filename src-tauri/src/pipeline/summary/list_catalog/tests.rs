@@ -836,7 +836,7 @@ fn third_review_only_a_set_apart_cover_introduces_the_body_across_a_credit() {
 
 #[test]
 fn third_review_contact_value_must_follow_a_lone_label() {
-    let next = "The buyer must pay within ten days.";
+    let next = "1.1 The buyer must pay within ten days.";
     for tail in [
         "Email:\nhelp@example.org",
         "Contact details\n\nEmail: \r\n  sales12@example.org",
@@ -856,5 +856,52 @@ fn third_review_contact_value_must_follow_a_lone_label() {
         "Fees apply. Email:\nhelp@example.org",
     ] {
         assert!(quotes(&build(&[tail, next]).pages[1]).is_empty(), "{tail}");
+    }
+}
+
+#[test]
+fn wrapped_contact_requires_a_numbered_capitalized_restart() {
+    let before = "If notices are sent to\nEmail:\nhelp@example.org";
+    let after = "the seller must respond within ten days.";
+    let doc = build(&[before, after]);
+    assert!(
+        quotes(&doc.pages[1]).is_empty(),
+        "{:?}",
+        quotes(&doc.pages[1])
+    );
+    for field in [
+        before,
+        "If notices are sent to\nPhone:\n(555) 555-0100",
+        "Email:\nhelp@example.org",
+    ] {
+        for continuation in [
+            after,
+            "The seller must respond within ten days.",
+            "Payment Terms\n\nThe seller must respond.",
+            "PAYMENT TERMS: The seller must respond.",
+            "1.1 the seller must respond.",
+            "2. the seller must respond.",
+            "1.1 $500 is due.",
+            "30 Days remain.",
+        ] {
+            let next = format!("{continuation} Notices are due Monday.");
+            assert_eq!(
+                quotes(&build(&[field, &next]).pages[1]),
+                ["Notices are due Monday."],
+                "{field} / {continuation}"
+            );
+        }
+        for clause in [
+            "1.1 The buyer must pay within ten days.",
+            "2. Fees apply.",
+            "Section 3. Term. Work starts tomorrow.",
+            "(b) Payment is due tomorrow.",
+        ] {
+            assert_eq!(
+                quotes(&build(&[field, clause]).pages[1]),
+                [clause],
+                "{field}"
+            );
+        }
     }
 }

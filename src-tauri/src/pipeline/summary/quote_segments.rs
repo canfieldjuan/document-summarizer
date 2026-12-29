@@ -138,8 +138,15 @@ fn prose_units(source: &str, group: Unit, retained: &[(usize, usize)]) -> Vec<Un
 // Only a demonstrated break can release the first point after an unfinished
 // range. Neither casing nor the final token proves sentence independence.
 #[cfg(test)]
+enum RangeEnd {
+    Independent,
+    Unfinished,
+    WrappedContact,
+}
+
+#[cfg(test)]
 pub(super) struct ListBoundaries<'a> {
-    open: bool,
+    prior: RangeEnd,
     repeated: std::collections::HashSet<(&'a str, usize)>,
 }
 
@@ -166,7 +173,7 @@ impl<'a> ListBoundaries<'a> {
             }
         }
         Self {
-            open: false,
+            prior: RangeEnd::Independent,
             repeated,
         }
     }
@@ -179,7 +186,15 @@ impl<'a> ListBoundaries<'a> {
         more_in_block: bool,
     ) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> {
         let source = &block.text[range.clone()];
-        let carry = self.open && !section_start(source.trim_start());
+        let opening = source.trim_start();
+        let carry = match self.prior {
+            RangeEnd::Independent => false,
+            RangeEnd::Unfinished => !section_start(opening),
+            // The label and address can interrupt a governing condition.
+            // Require evidence from the next range before releasing it.
+            RangeEnd::WrappedContact => !clause_marker(opening)
+                .is_some_and(|(rest, _)| rest.starts_with(char::is_uppercase)),
+        };
         let mut result = Vec::new();
         let mut prefix = None;
         for group in groups(source, super::MAX_CLAIM_CHARACTERS) {
@@ -218,10 +233,14 @@ impl<'a> ListBoundaries<'a> {
             let cover = more_in_block
                 && blank_after_first_line(source)
                 && super::coherent::page_furniture::running_label(source, page);
-            self.open = !last.complete
-                && !cover
-                && !self.repeated.contains(&(block.block_id.as_str(), offset))
-                && !separate_row(source, last, page);
+            self.prior = if last.complete
+                || cover
+                || self.repeated.contains(&(block.block_id.as_str(), offset))
+            {
+                RangeEnd::Independent
+            } else {
+                unfinished_end(source, last, page)
+            };
             if carry {
                 result[0].complete = false;
             }
@@ -242,19 +261,24 @@ fn line_start(source: &str, offset: usize) -> bool {
 }
 
 #[cfg(test)]
-fn separate_row(source: &str, unit: &Unit, page: u32) -> bool {
+fn unfinished_end(source: &str, unit: &Unit, page: u32) -> RangeEnd {
     use super::{coherent::page_furniture, eligibility};
     let text = &source[unit.start..unit.end];
     // A wrapped contact field needs both its own label row and a value
     // occupying the entire next row. Prose ending in an address can continue.
     if let Some((before, value)) = text.rsplit_once('\n') {
         let label = before.rsplit('\n').next().unwrap();
-        return line_start(source, unit.start + before.len() - label.len())
+        return if line_start(source, unit.start + before.len() - label.len())
             && lone_label(label.trim())
-            && eligibility::contact_value(value.trim());
+            && eligibility::contact_value(value.trim())
+        {
+            RangeEnd::WrappedContact
+        } else {
+            RangeEnd::Unfinished
+        };
     }
     if !line_start(source, unit.start) {
-        return false;
+        return RangeEnd::Unfinished;
     }
     let bare = text
         .strip_prefix('-')
@@ -262,13 +286,18 @@ fn separate_row(source: &str, unit: &Unit, page: u32) -> bool {
         .unwrap_or(text)
         .trim();
     let label = text.trim_end_matches('_').trim_end().trim_end_matches(':');
-    bare.parse::<u32>().is_ok()
+    let independent = bare.parse::<u32>().is_ok()
         || page_furniture::page_number(text, page)
         || eligibility::contact_row(text)
         || text.ends_with("___") && (label.is_empty() || eligibility::heading_title(label, 1))
         || lone_label(text)
         // A longer uppercase tail needs the same-edge evidence in ListBoundaries.
-        || !text.contains(char::is_whitespace) && printed_label(text)
+        || !text.contains(char::is_whitespace) && printed_label(text);
+    if independent {
+        RangeEnd::Independent
+    } else {
+        RangeEnd::Unfinished
+    }
 }
 
 #[cfg(test)]
@@ -293,10 +322,10 @@ fn numbered_title(label: &str) -> bool {
     super::eligibility::heading_title(&words, 1)
 }
 
-// Return the remainder after a printed ordinal. Bare amounts and dates
-// never start a clause merely because the first token is numeric.
+// Parse the printed ordinal once for both boundary rules. The flag
+// distinguishes an unadorned dotted ordinal from an explicit marker.
 #[cfg(test)]
-fn after_marker(text: &str) -> Option<&str> {
+fn clause_marker(text: &str) -> Option<(&str, bool)> {
     use super::coherent::whole_clauses::{article_ordinal, decimal_marker};
     let section = text
         .split_once(char::is_whitespace)
@@ -310,18 +339,29 @@ fn after_marker(text: &str) -> Option<&str> {
         .strip_prefix('(')
         .and_then(|s| s.strip_suffix(')'))
         .or_else(|| raw.strip_suffix(['.', ')']));
-    if marker.is_none() && section.is_none() {
-        // A bare decimal needs a title, not just a following capital letter.
-        let title = rest.split(['.', ':', '\n']).next().unwrap_or("");
-        if !raw.contains('.') || !numbered_title(title) {
-            return None;
-        }
+    let bare = marker.is_none() && section.is_none();
+    if bare && !raw.contains('.') {
+        return None;
     }
     let number = marker.unwrap_or(raw);
     (decimal_marker(number).is_some()
         || matches!(number.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z'])
         || article_ordinal(&number.to_ascii_uppercase()).is_some())
-    .then_some(rest)
+    .then_some((rest, bare))
+}
+
+#[cfg(test)]
+fn after_marker(text: &str) -> Option<&str> {
+    let (rest, bare) = clause_marker(text)?;
+    // Ordinary prose still needs title evidence to distinguish a bare
+    // decimal clause from an amount followed by a capitalized unit.
+    if bare {
+        let title = rest.split(['.', ':', '\n']).next().unwrap_or("");
+        if !numbered_title(title) {
+            return None;
+        }
+    }
+    Some(rest)
 }
 
 #[cfg(test)]
