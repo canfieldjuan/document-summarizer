@@ -1,4 +1,5 @@
-//! Source side of the next General list. No requests or delivery in this slice.
+//! Inactive General list catalog and selection. No delivery or saved-format changes.
+mod classification;
 use super::coherent::page_furniture::{Furniture, Policy};
 use super::*;
 use std::ops::Range;
@@ -9,22 +10,23 @@ pub(super) struct CatalogV1 {
     pub pages: Vec<Page>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Page {
     pub number: u32,
     pub eligibility_loss: Option<eligibility::Omission>,
     pub furniture_only: bool,
+    pub heading_eligible: bool,
     pub spans: Vec<Span>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Span {
     pub block_id: String,
     pub bytes: Range<usize>,
     pub content: Content,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) enum Content {
     Exact(String),
     Furniture,
@@ -57,6 +59,7 @@ impl CatalogV1 {
             catalog.pages.push(Page {
                 number: page.page_number,
                 eligibility_loss,
+                heading_eligible: eligibility::heading_admitted(&text),
                 furniture_only: furniture.excluded_pages.contains(&page.page_number),
                 spans: Vec::new(),
             });

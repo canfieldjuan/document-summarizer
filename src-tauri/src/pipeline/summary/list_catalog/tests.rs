@@ -905,3 +905,78 @@ fn wrapped_contact_requires_a_numbered_capitalized_restart() {
         }
     }
 }
+
+#[test]
+fn slice_two_standalone_answers() {
+    let q = "Is a deposit due?";
+    for answer in ["Yes.", "Not Yet.", "Pending Review."] {
+        let text = format!("{q}\n{answer}\nIs it refundable?");
+        assert_eq!(
+            quotes(&build(&[&text]).pages[0]),
+            [q, answer, "Is it refundable?"]
+        );
+    }
+    let doc = build(&[q, "Yes.\nIs it refundable?"]);
+    assert_eq!(quotes(&doc.pages[1]), ["Yes.", "Is it refundable?"]);
+}
+
+#[test]
+fn slice_two_article_headings() {
+    for header in [
+        "ARTICLE IV. Term.",
+        "Article 3. Fees & Costs.",
+        "ARTICLE IV.\n\nTerm.",
+    ] {
+        let clause = format!("{header} Service ends tomorrow.");
+        let text = format!("Payment is due Friday. {clause} Notices are due Monday.");
+        assert_eq!(
+            quotes(&build(&[&text]).pages[0]),
+            ["Payment is due Friday.", &clause, "Notices are due Monday."]
+        );
+    }
+}
+
+#[test]
+fn slice_two_negative_answer() {
+    for divider in ["\n", "\n\n"] {
+        let source = format!("Is a deposit due?{divider}No.{divider}Is it refundable?");
+        assert_eq!(
+            quotes(&build(&[&source]).pages[0]),
+            ["Is a deposit due?", "No.", "Is it refundable?"]
+        );
+    }
+}
+
+#[test]
+fn slice_two_negative_answer_requires_a_question_and_a_whole_row() {
+    let split = build(&["Is this approved?", "No.\nWhen does it end?"]);
+    assert_eq!(quotes(&split.pages[1]), ["No.", "When does it end?"]);
+    for source in [
+        "No.\nTwelve applies.",
+        "See the reference.\nNo.\nTwelve applies.",
+    ] {
+        let doc = build(&[source]);
+        assert_eq!(quotes(&doc.pages[0]).last(), Some(&"No.\nTwelve applies."));
+    }
+    for row in [" No.\nTwelve applies.", "\nNo. Twelve applies."] {
+        let text = format!("Which reference?{row}");
+        assert_eq!(
+            quotes(&build(&[&text]).pages[0]),
+            ["Which reference?", row.trim()]
+        );
+    }
+}
+
+#[test]
+fn slice_two_answers_do_not_disable_initials_or_explicit_headings() {
+    let text = "Who must sign?\nDr.\nSmith must sign. Who pays?\nARTICLE IV. Fees. Buyer pays.";
+    assert_eq!(
+        quotes(&build(&[text]).pages[0]),
+        [
+            "Who must sign?",
+            "Dr.\nSmith must sign.",
+            "Who pays?",
+            "ARTICLE IV. Fees. Buyer pays."
+        ]
+    );
+}
