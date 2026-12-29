@@ -4110,7 +4110,17 @@ fn generate_summary_with_coverage_repair(
                             })
                             .map(|_| source_framing_repair_integrity_response())
                     });
-                if let Some(failure) = preservation_failure {
+                // Trim ends synthesis before the ordinary validation loop. A
+                // stronger obligation here must still allow the verified fallback.
+                let recovery_failure = match preservation_failure {
+                    None if !modal_strengthening_feedback(&result.claims, &result.evidence)?
+                        .is_empty() =>
+                    {
+                        Some(modal_strengthening_failure())
+                    }
+                    other => other,
+                };
+                if let Some(failure) = recovery_failure {
                     if let Some(generated) = take_generated_fallback(
                         &mut modal_fallback,
                         &mut window_fallback,

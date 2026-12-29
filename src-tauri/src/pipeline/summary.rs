@@ -12224,6 +12224,26 @@ mod tests {
                     "foreign" => json!({"units":[{"text":"Rejected model prose.","source_ids":["foreign-source"]}]}).to_string(),
                     "limit" => json!({"units":[{"text":"x".repeat(1200),"source_ids":[source]}]}).to_string(),
                     "clipped" => json!({"units":[{"text":"x".repeat(1198),"source_ids":[source]}]}).to_string(),
+                    "modal-complete" | "modal-under" | "modal-limit" => {
+                        let sources = prompt["source_segments"].as_array().unwrap();
+                        let weak = sources.iter().find(|s| {
+                            s["exact_quote"].as_str().unwrap().contains("The interpreter should retain")
+                        }).expect("fixture needs the weaker source statement");
+                        let mut pages = HashSet::new();
+                        let ids = std::iter::once(weak).chain(sources)
+                            .filter(|s| pages.insert(s["page_number"].as_u64().unwrap()))
+                            .take(3)
+                            .map(|s| &s["source_id"])
+                            .collect::<Vec<_>>();
+                        assert_eq!(ids.len(), 3);
+                        let mut text = "The interpreter must retain it under Section 1 across the page boundary.".to_owned();
+                        if self.kind != "modal-complete" {
+                            let length = if self.kind == "modal-limit" { 1200 } else { 1197 };
+                            text.push_str(" Next ");
+                            text.push_str(&"x".repeat(length - text.len()));
+                        }
+                        json!({"units":[{"text":text,"source_ids":ids}]}).to_string()
+                    }
                     "identity" => "{".to_string(),
                     _ => unreachable!(),
                 };
@@ -12258,6 +12278,43 @@ mod tests {
                 repeat_tails: None,
             },
         }
+    }
+
+    #[test]
+    fn general_recovered_modal_strengthening_uses_verified_fallback() {
+        let outcomes = ["modal-complete", "modal-under", "modal-limit"].map(|kind| {
+            let database = TestDatabase::new();
+            let (mut conn, run_id) = chunked_run(&database);
+            let runtime = rejected_general_runtime(kind, false);
+            let result = summarize_chunked_document(&mut conn, &runtime, &run_id);
+            let state = get_pipeline_run(&conn, &run_id).unwrap().unwrap().state;
+            let drafts = runtime.inner.requests.lock().unwrap().iter().filter(|request| {
+                matches!(&request.output_format, ModelOutputFormat::JsonSchema { name, .. } if name == coherent::SCHEMA_NAME)
+            }).count();
+            let mode = result.map(|completed| {
+                assert!(completed.summary.warnings.iter().any(|warning|
+                    warning.code == "COHERENT_SUMMARY_MODEL_OUTPUT_INVALID"));
+                assert_eq!(summary_cited_pages(&completed.citations).unwrap().len(), 5);
+                completed.citations.presentation_mode
+            }).map_err(|error| error.code().to_owned());
+            (kind, mode, state, drafts)
+        });
+        let fallback = |kind, drafts| {
+            (
+                kind,
+                Ok(SummaryPresentationMode::ClaimLedgerFallback),
+                PipelineState::CompleteWithWarnings,
+                drafts,
+            )
+        };
+        assert_eq!(
+            outcomes,
+            [
+                fallback("modal-complete", 2),
+                fallback("modal-under", 1),
+                fallback("modal-limit", 1),
+            ]
+        );
     }
 
     #[test]
