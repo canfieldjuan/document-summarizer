@@ -56,7 +56,7 @@ Story and Contract still reject a duplicate. Different final text or a
 different evidence set always remains distinct. Do not compare raw copies
 separately, fold case or whitespace, merge citations or compare across replies.
 
-For example, “The gate opens at noon.” with `[s1, s2]` and the same text with
+For example, “The gate opens at midnight.” with `[s1, s2]` and the same text with
 `[s2, s1]` resolve to one paragraph. Two different unfinished tails can also
 leave that same cited sentence after trimming. Both cases preserve the first
 copy and every distinct sibling. Comparing the inputs before recovery would
@@ -91,8 +91,8 @@ text requirement for every retained unit.
 - Reuse `trim::prefix` and its existing sentence and qualification rules.
   Keep the longest safe complete prefix byte for byte with its original
   sources. Never finish a word, append punctuation or generate a replacement.
-  “The gate opens at noon. Visitors must br” can retain the first sentence.
-  “The gate opens at noon. Unless the road” loses the entire unit because
+  “The gate opens at midnight. Visitors must br” can retain the first sentence.
+  “The gate opens at midnight. Unless the road” loses the entire unit because
   the tail may qualify the statement. Withhold a unit with no safe sentence.
 - Keep complete siblings unchanged and in order. Reparse the survivors and
   resolve final repeats under A. Preserve the existing withholding warnings.
