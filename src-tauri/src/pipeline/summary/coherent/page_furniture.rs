@@ -1,10 +1,15 @@
 //! Page furniture is excluded as original byte ranges, before quote packing.
 use super::*;
 
+#[cfg(test)]
+mod list_v1;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::pipeline::summary) enum Policy {
     Original,
     RunningMetadata,
+    #[cfg(test)]
+    ListV1,
 }
 
 pub(in crate::pipeline::summary) struct Furniture {
@@ -74,24 +79,29 @@ fn operative(text: &str) -> bool {
         })
 }
 
-fn page_number(text: &str, page: u32) -> bool {
-    let text = normalized(text);
-    let bare = page.to_string();
-    if text == bare || text == format!("page {page}") {
-        return true;
-    }
-    let text = text.strip_prefix("page ").unwrap_or(&text);
-    for separator in [" of ", " / ", "/"] {
-        if let Some((first, total)) = text.split_once(separator) {
-            if first == bare && total.parse::<u32>().is_ok_and(|total| total >= page) {
-                return true;
-            }
-        }
-    }
-    false
+pub(in crate::pipeline::summary) fn page_number(text: &str, page: u32) -> bool {
+    counter_shape(text, page, None).is_some()
 }
 
-fn running_label(text: &str, page: u32) -> bool {
+// Historical versions require a plausible denominator. A reconstructed list
+// knows the page total and binds the repeated shape to that exact number.
+fn counter_shape(text: &str, page: u32, expected: Option<usize>) -> Option<String> {
+    let text = normalized(text);
+    let bare = page.to_string();
+    let printed = text.strip_prefix("page ").unwrap_or(&text);
+    if printed != bare {
+        let (first, total) = [" of ", " / ", "/"]
+            .into_iter()
+            .find_map(|sep| printed.split_once(sep))?;
+        let total = total.parse::<u32>().ok()?;
+        if first != bare || total < page || expected.is_some_and(|n| n != total as usize) {
+            return None;
+        }
+    }
+    Some(text.replacen(&bare, "#", 1))
+}
+
+pub(in crate::pipeline::summary) fn running_label(text: &str, page: u32) -> bool {
     let text = text.trim();
     if text.len() > 120
         || text.split_whitespace().count() > 12
@@ -360,6 +370,8 @@ impl Furniture {
         document: &NormalizedDocument,
         policy: Policy,
     ) -> Self {
+        #[cfg(test)]
+        let title = list_v1::title(document);
         let mut candidates = if policy == Policy::RunningMetadata {
             metadata_candidates(document)
         } else {
@@ -384,9 +396,29 @@ impl Furniture {
                     .map(|(index, _)| index)
                     .collect::<Vec<_>>();
                 for (index, &(start, end, line)) in lines.iter().enumerate() {
-                    let edge = (block_index == 0 && nonempty.first() == Some(&index))
-                        || (block_index + 1 == page.content.len()
-                            && nonempty.last() == Some(&index));
+                    let top = block_index == 0 && nonempty.first() == Some(&index);
+                    let bottom =
+                        block_index + 1 == page.content.len() && nonempty.last() == Some(&index);
+                    let edge = top || bottom;
+                    #[cfg(test)]
+                    if policy == Policy::ListV1 && edge {
+                        if let Some(key) = list_v1::edge_key(
+                            line.trim(),
+                            page.page_number,
+                            document.pages.len(),
+                            title,
+                        ) {
+                            let side = if top { "top" } else { "bottom" };
+                            candidates.push(Candidate {
+                                block_id: block.block_id.clone(),
+                                page: page.page_number,
+                                start,
+                                end,
+                                key: Some(format!("{side}:{key}")),
+                                minimum_pages: 2,
+                            });
+                        }
+                    }
                     if policy == Policy::Original
                         && edge
                         && (page_number(line, page.page_number)
@@ -401,7 +433,8 @@ impl Furniture {
                             minimum_pages: 2,
                         });
                     }
-                    if (index < 16 || index + 16 >= lines.len())
+                    let top_band = index < 16;
+                    if (top_band || index + 16 >= lines.len())
                         && normalized(line).contains("copyright")
                         && !numbered_heading(line)
                     {
@@ -411,6 +444,19 @@ impl Furniture {
                                 !line.trim().is_empty() && !numbered_heading(line)
                             })
                             .collect::<Vec<_>>();
+                        #[cfg(test)]
+                        let notice = if policy == Policy::ListV1 {
+                            let Some(last) =
+                                notice.iter().enumerate().position(|(i, (_, _, line))| {
+                                    list_v1::end_row(line, notice.get(i + 1).map_or("", |r| r.2))
+                                })
+                            else {
+                                continue;
+                            };
+                            &notice[..=last]
+                        } else {
+                            &notice[..]
+                        };
                         let mut notice_end = notice.last().map_or(end, |(_, end, _)| *end);
                         let text = &block.text[start..notice_end];
                         let lower = normalized(text);
@@ -420,27 +466,50 @@ impl Furniture {
                                 || lower.contains("electronically produced"))
                             && !operative(text)
                         {
-                            // The parser may put the publisher footer and its page
-                            // counter before the body. Remove only attached counters.
-                            for &(_, next_end, next_line) in &lines[index + notice.len()..] {
-                                if next_line.trim().is_empty()
-                                    || page_number(next_line, page.page_number)
+                            let mut rest = &lines[index + notice.len()..];
+                            let expected = match policy {
+                                #[cfg(test)]
+                                Policy::ListV1 => Some(document.pages.len()),
+                                _ => None,
+                            };
+                            // Keep whitespace and attached page numbers within
+                            // the exclusion. Never consume a neighboring term.
+                            while let Some((_, next_end, next_line)) = rest.first() {
+                                if !next_line.trim().is_empty()
+                                    && counter_shape(next_line, page.page_number, expected)
+                                        .is_none()
                                 {
-                                    notice_end = next_end;
-                                } else {
                                     break;
                                 }
+                                notice_end = *next_end;
+                                rest = &rest[1..];
                             }
+                            let key = match policy {
+                                Policy::Original => repeated_key(line),
+                                Policy::RunningMetadata => normalized(line),
+                                #[cfg(test)]
+                                Policy::ListV1 => {
+                                    let bottom =
+                                        block_index + 1 == page.content.len() && rest.is_empty();
+                                    let cover = block_index == 0 && top_band;
+                                    let Some(key) = list_v1::notice_key(
+                                        text,
+                                        page.page_number,
+                                        top,
+                                        bottom,
+                                        cover,
+                                    ) else {
+                                        continue;
+                                    };
+                                    key
+                                }
+                            };
                             candidates.push(Candidate {
                                 block_id: block.block_id.clone(),
                                 page: page.page_number,
                                 start,
                                 end: notice_end,
-                                key: Some(if policy == Policy::Original {
-                                    repeated_key(line)
-                                } else {
-                                    normalized(line)
-                                }),
+                                key: Some(key),
                                 minimum_pages: 2,
                             });
                         }
@@ -448,6 +517,14 @@ impl Furniture {
                 }
             }
         }
+        Self::from_candidates(document, policy, candidates)
+    }
+
+    fn from_candidates(
+        document: &NormalizedDocument,
+        policy: Policy,
+        candidates: Vec<Candidate>,
+    ) -> Self {
         let mut pages: HashMap<&str, HashSet<u32>> = HashMap::new();
         for candidate in &candidates {
             if let Some(key) = &candidate.key {
@@ -691,6 +768,7 @@ mod origin_tests {
 
     #[test]
     fn furniture_origin_band_majority_and_counter_boundaries() {
+        assert!(!page_number("Page 3 of 2", 3));
         for repeats in [1, 2, 3] {
             let fixture = document(|n| {
                 if n <= repeats {

@@ -25,6 +25,9 @@ mod direct;
 mod eligibility;
 mod identifiers;
 mod key_points;
+// Keep the new catalog off the live path until allocation and replay are ready.
+#[cfg(test)]
+mod list_catalog;
 mod pages;
 mod quote_segments;
 #[cfg(test)]
@@ -15266,7 +15269,7 @@ mod tests {
         }
     }
 
-    fn materiality_fixture(texts: &[String]) -> (NormalizedDocument, ChunkedDocument) {
+    pub(super) fn materiality_fixture(texts: &[String]) -> (NormalizedDocument, ChunkedDocument) {
         let (mut normalized, mut chunked) = sparse_page_scope_fixture(texts.len(), 400);
         for (page, text) in normalized.pages.iter_mut().zip(texts) {
             page.content[0].text = text.clone();

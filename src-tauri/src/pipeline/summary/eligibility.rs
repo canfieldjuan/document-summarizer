@@ -106,6 +106,31 @@ fn phone_marker(text: &str) -> bool {
     phone_marker_with_question_boundary(text, true)
 }
 
+// Contact evidence must account for the whole row. A number or address
+// embedded in a sentence is only a material marker, never a section break.
+#[cfg(test)]
+pub(super) fn contact_row(text: &str) -> bool {
+    let Some(index) = text.find(|c: char| c.is_ascii_digit() || matches!(c, '@' | '+' | '('))
+    else {
+        return false;
+    };
+    let name = text[..index]
+        .rsplit_once(char::is_whitespace)
+        .map_or("", |(name, _)| name);
+    let value = text[name.len()..].trim_start();
+    let name = name.trim_end().trim_end_matches(':');
+    (name.is_empty() || heading_title(name, 1)) && contact_value(value)
+}
+
+#[cfg(test)]
+pub(super) fn contact_value(value: &str) -> bool {
+    (!value.contains(char::is_whitespace) && email_marker(value))
+        || value
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.' | ' '))
+            && phone_marker(value)
+}
+
 fn phone_marker_v11(text: &str) -> bool {
     phone_marker_with_question_boundary(text, false)
 }
@@ -347,10 +372,14 @@ pub(super) fn classify(text: &str) -> Option<Omission> {
 /// Restrict residual model discretion to short title-shaped text without values,
 /// sentence punctuation, or common assertion/obligation/exception markers.
 pub(super) fn heading_admitted(text: &str) -> bool {
+    heading_title(text, 2)
+}
+
+pub(super) fn heading_title(text: &str, minimum_words: usize) -> bool {
     let text = text.trim();
     let words = text.split_whitespace().collect::<Vec<_>>();
     if text.chars().count() > 120
-        || !(2..=12).contains(&words.len())
+        || !(minimum_words..=12).contains(&words.len())
         || !text.chars().all(|c| c.is_alphabetic() || c.is_whitespace())
     {
         return false;

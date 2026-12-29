@@ -211,7 +211,7 @@ impl SourceClause {
     }
 }
 
-fn decimal_marker(marker: &str) -> Option<Vec<String>> {
+pub(in crate::pipeline::summary) fn decimal_marker(marker: &str) -> Option<Vec<String>> {
     let marker = marker.trim();
     let marker = marker.strip_suffix(['.', ')']).unwrap_or(marker);
     let parts = marker.split('.').collect::<Vec<_>>();
@@ -329,7 +329,7 @@ fn article_ordinal_prefix(text: &str) -> Option<(u32, &str)> {
     Some((article_ordinal(&text[..end])?, &text[end..]))
 }
 
-fn article_ordinal(ordinal: &str) -> Option<u32> {
+pub(in crate::pipeline::summary) fn article_ordinal(ordinal: &str) -> Option<u32> {
     let number = if ordinal.len() <= 3 && ordinal.bytes().all(|b| b.is_ascii_digit()) {
         ordinal.parse::<u32>().ok().filter(|v| *v > 0)?
     } else {
