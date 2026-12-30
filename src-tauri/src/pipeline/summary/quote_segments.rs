@@ -95,13 +95,24 @@ fn groups(source: &str, form_limit: usize) -> Vec<Unit> {
 }
 
 fn prose_units(source: &str, group: Unit, retained: &[(usize, usize)]) -> Vec<Unit> {
+    prose_with_boundary(source, group, retained, |start, end, limit| {
+        analysis_sentence_boundary(source, start, end, limit, false)
+    })
+}
+
+fn prose_with_boundary(
+    source: &str,
+    group: Unit,
+    retained: &[(usize, usize)],
+    boundary: impl Fn(usize, usize, usize) -> bool,
+) -> Vec<Unit> {
     let text = &source[group.start..group.end];
     let mut start = group.start;
     let mut group_units: Vec<Unit> = Vec::new();
     for (offset, sentence) in text.split_sentence_bound_indices() {
         let end = group.start + offset + sentence.len();
         let relative_end = text[..offset + sentence.len()].trim_end().len();
-        if !analysis_sentence_boundary(source, start, end, group.end, false)
+        if !boundary(start, end, group.end)
             || retained
                 .iter()
                 .any(|&(begin, finish)| begin < relative_end && relative_end < finish)
@@ -138,8 +149,16 @@ fn prose_units(source: &str, group: Unit, retained: &[(usize, usize)]) -> Vec<Un
 // Only a demonstrated break can release the first point after an unfinished
 // range. Neither casing nor the final token proves sentence independence.
 #[cfg(test)]
+enum RangeEnd {
+    Independent,
+    Unfinished,
+    Question,
+    WrappedContact,
+}
+
+#[cfg(test)]
 pub(super) struct ListBoundaries<'a> {
-    open: bool,
+    prior: RangeEnd,
     repeated: std::collections::HashSet<(&'a str, usize)>,
 }
 
@@ -166,7 +185,7 @@ impl<'a> ListBoundaries<'a> {
             }
         }
         Self {
-            open: false,
+            prior: RangeEnd::Independent,
             repeated,
         }
     }
@@ -179,14 +198,23 @@ impl<'a> ListBoundaries<'a> {
         more_in_block: bool,
     ) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> {
         let source = &block.text[range.clone()];
-        let carry = self.open && !section_start(source.trim_start());
-        let mut result = Vec::new();
+        let opening = source.trim_start();
+        let mut after_question = matches!(self.prior, RangeEnd::Question);
+        let carry = match self.prior {
+            RangeEnd::Independent => false,
+            RangeEnd::Question | RangeEnd::Unfinished => !section_start(opening),
+            // The label and address can interrupt a governing condition.
+            // Require evidence from the next range before releasing it.
+            RangeEnd::WrappedContact => !clause_marker(opening)
+                .is_some_and(|(rest, _)| rest.starts_with(char::is_uppercase)),
+        };
+        let mut result: Vec<Unit> = Vec::new();
         let mut prefix = None;
         for group in groups(source, super::MAX_CLAIM_CHARACTERS) {
             let text = &source[group.start..group.end];
             let values = form_values(text, false);
             let units = if values.is_empty() {
-                list_prose(source, group)
+                list_prose(source, group, after_question)
             } else {
                 vec![Unit {
                     complete: !values.iter().any(|v| unfinished_condition(v.trim_end())),
@@ -194,15 +222,28 @@ impl<'a> ListBoundaries<'a> {
                 }]
             };
             for mut unit in units {
-                if !(carry && result.is_empty()) && clause_heading(source, &unit, prefix) {
+                if !(carry && result.is_empty())
+                    && clause_heading(source, &unit, prefix, after_question)
+                {
                     prefix.get_or_insert(unit.start);
                     continue;
                 }
                 unit.start = prefix.take().unwrap_or(unit.start);
+                // A question governs the next answer, including a run of
+                // questions with one answer. Only this range owns the bytes.
+                let text = &source[unit.start..unit.end];
+                if after_question && after_marker(text).is_none() {
+                    if let Some(prompt) = result.pop() {
+                        unit.start = prompt.start;
+                    }
+                }
+                after_question = question(text);
+                unit.complete &= !after_question;
                 result.push(unit);
             }
         }
         if let Some(start) = prefix {
+            after_question = false;
             result.push(Unit {
                 start,
                 end: source.trim_end().len(),
@@ -218,10 +259,16 @@ impl<'a> ListBoundaries<'a> {
             let cover = more_in_block
                 && blank_after_first_line(source)
                 && super::coherent::page_furniture::running_label(source, page);
-            self.open = !last.complete
-                && !cover
-                && !self.repeated.contains(&(block.block_id.as_str(), offset))
-                && !separate_row(source, last, page);
+            self.prior = if after_question {
+                RangeEnd::Question
+            } else if last.complete
+                || cover
+                || self.repeated.contains(&(block.block_id.as_str(), offset))
+            {
+                RangeEnd::Independent
+            } else {
+                unfinished_end(source, last, page)
+            };
             if carry {
                 result[0].complete = false;
             }
@@ -242,19 +289,24 @@ fn line_start(source: &str, offset: usize) -> bool {
 }
 
 #[cfg(test)]
-fn separate_row(source: &str, unit: &Unit, page: u32) -> bool {
+fn unfinished_end(source: &str, unit: &Unit, page: u32) -> RangeEnd {
     use super::{coherent::page_furniture, eligibility};
     let text = &source[unit.start..unit.end];
     // A wrapped contact field needs both its own label row and a value
     // occupying the entire next row. Prose ending in an address can continue.
     if let Some((before, value)) = text.rsplit_once('\n') {
         let label = before.rsplit('\n').next().unwrap();
-        return line_start(source, unit.start + before.len() - label.len())
+        return if line_start(source, unit.start + before.len() - label.len())
             && lone_label(label.trim())
-            && eligibility::contact_value(value.trim());
+            && eligibility::contact_value(value.trim())
+        {
+            RangeEnd::WrappedContact
+        } else {
+            RangeEnd::Unfinished
+        };
     }
     if !line_start(source, unit.start) {
-        return false;
+        return RangeEnd::Unfinished;
     }
     let bare = text
         .strip_prefix('-')
@@ -262,13 +314,18 @@ fn separate_row(source: &str, unit: &Unit, page: u32) -> bool {
         .unwrap_or(text)
         .trim();
     let label = text.trim_end_matches('_').trim_end().trim_end_matches(':');
-    bare.parse::<u32>().is_ok()
+    let independent = bare.parse::<u32>().is_ok()
         || page_furniture::page_number(text, page)
         || eligibility::contact_row(text)
         || text.ends_with("___") && (label.is_empty() || eligibility::heading_title(label, 1))
         || lone_label(text)
         // A longer uppercase tail needs the same-edge evidence in ListBoundaries.
-        || !text.contains(char::is_whitespace) && printed_label(text)
+        || !text.contains(char::is_whitespace) && printed_label(text);
+    if independent {
+        RangeEnd::Independent
+    } else {
+        RangeEnd::Unfinished
+    }
 }
 
 #[cfg(test)]
@@ -293,13 +350,20 @@ fn numbered_title(label: &str) -> bool {
     super::eligibility::heading_title(&words, 1)
 }
 
-// Return the remainder after a printed ordinal. Bare amounts and dates
-// never start a clause merely because the first token is numeric.
+// Parse the printed ordinal once for both boundary rules. The flag
+// distinguishes an unadorned dotted ordinal from an explicit marker.
 #[cfg(test)]
-fn after_marker(text: &str) -> Option<&str> {
+fn clause_marker(text: &str) -> Option<(&str, bool)> {
     use super::coherent::whole_clauses::{article_ordinal, decimal_marker};
-    let section = text
-        .split_once(char::is_whitespace)
+    let named = text.split_once(char::is_whitespace);
+    if let Some((_, tail)) = named.filter(|(name, _)| name.eq_ignore_ascii_case("article")) {
+        let tail = tail.trim_start();
+        let (ordinal, rest) = tail.split_once(char::is_whitespace).unwrap_or((tail, ""));
+        let ordinal = ordinal.strip_suffix('.').unwrap_or(ordinal);
+        article_ordinal(&ordinal.to_ascii_uppercase())?;
+        return Some((rest.trim_start(), false));
+    }
+    let section = named
         .filter(|(name, _)| name.eq_ignore_ascii_case("section"))
         .map(|(_, s)| s)
         .or_else(|| text.strip_prefix('§'));
@@ -310,18 +374,29 @@ fn after_marker(text: &str) -> Option<&str> {
         .strip_prefix('(')
         .and_then(|s| s.strip_suffix(')'))
         .or_else(|| raw.strip_suffix(['.', ')']));
-    if marker.is_none() && section.is_none() {
-        // A bare decimal needs a title, not just a following capital letter.
-        let title = rest.split(['.', ':', '\n']).next().unwrap_or("");
-        if !raw.contains('.') || !numbered_title(title) {
-            return None;
-        }
+    let bare = marker.is_none() && section.is_none();
+    if bare && !raw.contains('.') {
+        return None;
     }
     let number = marker.unwrap_or(raw);
     (decimal_marker(number).is_some()
         || matches!(number.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z'])
         || article_ordinal(&number.to_ascii_uppercase()).is_some())
-    .then_some(rest)
+    .then_some((rest, bare))
+}
+
+#[cfg(test)]
+fn after_marker(text: &str) -> Option<&str> {
+    let (rest, bare) = clause_marker(text)?;
+    // Ordinary prose still needs title evidence to distinguish a bare
+    // decimal clause from an amount followed by a capitalized unit.
+    if bare {
+        let title = rest.split(['.', ':', '\n']).next().unwrap_or("");
+        if !numbered_title(title) {
+            return None;
+        }
+    }
+    Some(rest)
 }
 
 #[cfg(test)]
@@ -342,11 +417,44 @@ fn section_start(text: &str) -> bool {
             && super::eligibility::heading_title(line.trim_end().trim_end_matches(['.', ':']), 1)
 }
 
+#[cfg(test)]
+fn question(text: &str) -> bool {
+    text.trim_end_matches(super::is_analysis_sentence_closer)
+        .ends_with(['?', '？', '؟'])
+}
+
 // Unicode sentence boundaries can include a following lowercase ordinal
 // in the preceding sentence. Offer the same sentence owner a boundary
 // immediately before a confirmed marker, retaining abbreviation protection.
 #[cfg(test)]
-fn list_prose(source: &str, group: Unit) -> Vec<Unit> {
+fn list_prose(source: &str, group: Unit, after_question: bool) -> Vec<Unit> {
+    // Keep “No. 12.” intact. After a question, a paragraph end, a separate
+    // row or the next clause distinguishes a negative from a reference.
+    // Use the same decision before a marker and inside the resulting slice.
+    let boundary = |start: usize, end: usize, limit: usize| {
+        if analysis_sentence_boundary(source, start, end, limit, false) {
+            return true;
+        }
+        let printed = source[start..end].trim_end();
+        let token = printed.split_whitespace().next_back().unwrap_or_default();
+        if !token.eq_ignore_ascii_case("no.") {
+            return false;
+        }
+        let row_end = start + printed.len();
+        let row_start = row_end - token.len();
+        let before = source[..row_start].trim_end();
+        let follows_question = if before.is_empty() {
+            after_question
+        } else {
+            question(before)
+        };
+        let rest = &source[row_end..group.end];
+        follows_question
+            && (rest.is_empty()
+                || line_start(source, row_start)
+                    && rest.lines().next().is_none_or(|s| s.trim().is_empty())
+                || after_marker(rest.trim_start()).is_some_and(|body| !body.is_empty()))
+    };
     let mut units = Vec::new();
     let mut start = group.start;
     for (offset, _) in source[group.start..group.end].match_indices(['.', '?', '!']) {
@@ -354,9 +462,9 @@ fn list_prose(source: &str, group: Unit) -> Vec<Unit> {
         let rest = &source[end..group.end];
         if rest.starts_with(char::is_whitespace)
             && after_marker(rest.trim_start()).is_some()
-            && analysis_sentence_boundary(source, start, end, group.end, false)
+            && boundary(start, end, group.end)
         {
-            units.extend(prose_units(
+            units.extend(prose_with_boundary(
                 source,
                 Unit {
                     start,
@@ -364,16 +472,22 @@ fn list_prose(source: &str, group: Unit) -> Vec<Unit> {
                     complete: true,
                 },
                 &[],
+                boundary,
             ));
             start = group.end - rest.trim_start().len();
         }
     }
-    units.extend(prose_units(source, Unit { start, ..group }, &[]));
+    units.extend(prose_with_boundary(
+        source,
+        Unit { start, ..group },
+        &[],
+        boundary,
+    ));
     units
 }
 
 #[cfg(test)]
-fn clause_heading(source: &str, unit: &Unit, prefix: Option<usize>) -> bool {
+fn clause_heading(source: &str, unit: &Unit, prefix: Option<usize>, after_question: bool) -> bool {
     let text = &source[unit.start..unit.end];
     let rest = after_marker(text);
     let title = rest.unwrap_or(text);
@@ -390,7 +504,10 @@ fn clause_heading(source: &str, unit: &Unit, prefix: Option<usize>) -> bool {
     if numbered || rest.is_some() {
         numbered_title(label)
     } else {
-        line_start(source, unit.start) && super::eligibility::heading_title(label, 1)
+        // A new line does not turn a short answer into a heading.
+        !after_question
+            && line_start(source, unit.start)
+            && super::eligibility::heading_title(label, 1)
     }
 }
 
@@ -557,6 +674,14 @@ pub(super) fn qualification(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slice_two_article_requires_a_printed_ordinal() {
+        for text in ["ARTICLE IIII.", "Article A.", "Article 0.", "Edition IV."] {
+            assert_eq!(clause_marker(text), None, "{text}");
+        }
+        assert_eq!(clause_marker("Article iv Term."), Some(("Term.", false)));
+    }
 
     #[test]
     fn bounded_whole_blocks_and_unusable_units_keep_the_existing_limits() {

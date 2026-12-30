@@ -694,16 +694,16 @@ fn second_review_clause_markers_belong_to_the_following_point() {
 fn second_review_inline_answers_are_not_headings() {
     for heading in ["Term.", "4. Term.", "(b) Term."] {
         let answer = format!("{heading} Yes.");
-        let source = format!("{answer} Is it refundable?");
+        let source = format!("{answer} Is it refundable? Yes.");
         assert_eq!(
             quotes(&build(&[&source]).pages[0]),
-            [&answer, "Is it refundable?"]
+            [&answer, "Is it refundable? Yes."]
         );
     }
-    let doc = build(&["Is a deposit due? Yes. Is it refundable?"]);
+    let doc = build(&["Is a deposit due? Yes. Is it refundable? Yes."]);
     assert_eq!(
         quotes(&doc.pages[0]),
-        ["Is a deposit due?", "Yes.", "Is it refundable?"]
+        ["Is a deposit due? Yes.", "Is it refundable? Yes."]
     );
     assert_eq!(
         quotes(&build(&["Work begins.\nTerm. Service ends tomorrow."]).pages[0]),
@@ -836,7 +836,7 @@ fn third_review_only_a_set_apart_cover_introduces_the_body_across_a_credit() {
 
 #[test]
 fn third_review_contact_value_must_follow_a_lone_label() {
-    let next = "The buyer must pay within ten days.";
+    let next = "1.1 The buyer must pay within ten days.";
     for tail in [
         "Email:\nhelp@example.org",
         "Contact details\n\nEmail: \r\n  sales12@example.org",
@@ -857,4 +857,259 @@ fn third_review_contact_value_must_follow_a_lone_label() {
     ] {
         assert!(quotes(&build(&[tail, next]).pages[1]).is_empty(), "{tail}");
     }
+}
+
+#[test]
+fn wrapped_contact_requires_a_numbered_capitalized_restart() {
+    let before = "If notices are sent to\nEmail:\nhelp@example.org";
+    let after = "the seller must respond within ten days.";
+    let doc = build(&[before, after]);
+    assert!(
+        quotes(&doc.pages[1]).is_empty(),
+        "{:?}",
+        quotes(&doc.pages[1])
+    );
+    for field in [
+        before,
+        "If notices are sent to\nPhone:\n(555) 555-0100",
+        "Email:\nhelp@example.org",
+    ] {
+        for continuation in [
+            after,
+            "The seller must respond within ten days.",
+            "Payment Terms\n\nThe seller must respond.",
+            "PAYMENT TERMS: The seller must respond.",
+            "1.1 the seller must respond.",
+            "2. the seller must respond.",
+            "1.1 $500 is due.",
+            "30 Days remain.",
+        ] {
+            let next = format!("{continuation} Notices are due Monday.");
+            assert_eq!(
+                quotes(&build(&[field, &next]).pages[1]),
+                ["Notices are due Monday."],
+                "{field} / {continuation}"
+            );
+        }
+        for clause in [
+            "1.1 The buyer must pay within ten days.",
+            "2. Fees apply.",
+            "Section 3. Term. Work starts tomorrow.",
+            "(b) Payment is due tomorrow.",
+        ] {
+            assert_eq!(
+                quotes(&build(&[field, clause]).pages[1]),
+                [clause],
+                "{field}"
+            );
+        }
+    }
+}
+
+#[test]
+fn slice_two_standalone_answers() {
+    let q = "Is a deposit due?";
+    for answer in ["Yes.", "Not Yet.", "Pending Review."] {
+        let pair = format!("{q}\n{answer}");
+        let text = format!("{pair}\nIs it refundable? Yes.");
+        assert_eq!(
+            quotes(&build(&[&text]).pages[0]),
+            [pair.as_str(), "Is it refundable? Yes."]
+        );
+    }
+    let doc = build(&[q, "Yes.\nIs it refundable? Yes."]);
+    assert_eq!(quotes(&doc.pages[1]), ["Is it refundable? Yes."]);
+}
+
+#[test]
+fn slice_two_article_headings() {
+    for header in [
+        "ARTICLE IV. Term.",
+        "Article 3. Fees & Costs.",
+        "ARTICLE IV.\n\nTerm.",
+    ] {
+        let clause = format!("{header} Service ends tomorrow.");
+        let text = format!("Payment is due Friday. {clause} Notices are due Monday.");
+        assert_eq!(
+            quotes(&build(&[&text]).pages[0]),
+            ["Payment is due Friday.", &clause, "Notices are due Monday."]
+        );
+    }
+}
+
+#[test]
+fn slice_two_negative_answer() {
+    for divider in ["\n", "\n\n", "\r\n\r\n", "\n  \n"] {
+        let pair = format!("Is a deposit due?{divider}No.");
+        let source = format!("{pair}{divider}Is it refundable? Yes.");
+        assert_eq!(
+            quotes(&build(&[&source]).pages[0]),
+            [pair.as_str(), "Is it refundable? Yes."]
+        );
+    }
+}
+
+#[test]
+fn slice_two_negative_answer_requires_a_question_and_a_whole_row() {
+    let split = build(&["Is this approved?", "No.\nWhen does it end? Friday."]);
+    assert_eq!(quotes(&split.pages[1]), ["When does it end? Friday."]);
+    for source in [
+        "No.\nTwelve applies.",
+        "See the reference.\nNo.\nTwelve applies.",
+    ] {
+        let doc = build(&[source]);
+        assert_eq!(quotes(&doc.pages[0]).last(), Some(&"No.\nTwelve applies."));
+    }
+    for row in [" No.\nTwelve applies.", "\nNo. Twelve applies."] {
+        let text = format!("Which reference?{row}");
+        assert_eq!(quotes(&build(&[&text]).pages[0]), [text.as_str()]);
+    }
+}
+
+#[test]
+fn slice_two_answers_do_not_disable_initials_or_explicit_headings() {
+    let text = "Who must sign?\nDr.\nSmith must sign. Who pays?\nARTICLE IV. Fees. Buyer pays.";
+    assert_eq!(
+        quotes(&build(&[text]).pages[0]),
+        [
+            "Who must sign?\nDr.\nSmith must sign.",
+            "ARTICLE IV. Fees. Buyer pays."
+        ]
+    );
+}
+
+#[test]
+fn qa_governing_context() {
+    let mut failures = vec![];
+    for (source, expected) in [
+        ("Is a deposit due?\nNo.", vec!["Is a deposit due?\nNo."]),
+        (
+            "How long is the warranty?\n30 days.",
+            vec!["How long is the warranty?\n30 days."],
+        ),
+        (
+            "Can the buyer cancel? Only with ten days notice.",
+            vec!["Can the buyer cancel? Only with ten days notice."],
+        ),
+        (
+            "Is it paid? No. Is it refundable? Yes. The buyer pays.",
+            vec!["Is it paid? No. Is it refundable? Yes.", "The buyer pays."],
+        ),
+        (
+            "1. Is it paid?\nNo.\n2. Is it refundable?\nYes.",
+            vec!["1. Is it paid?\nNo.", "2. Is it refundable?\nYes."],
+        ),
+        (
+            "Who pays? Who files?\n\nThe buyer. Notices expire.",
+            vec!["Who pays? Who files?\n\nThe buyer.", "Notices expire."],
+        ),
+    ] {
+        let catalog = build(&[source]);
+        let actual = quotes(&catalog.pages[0]);
+        if actual != expected {
+            failures.push(format!("{source:?} gave {actual:?}, expected {expected:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn qa_end_of_range() {
+    let doc = build(&["Is a deposit due?", "No.\nThe buyer pays rent."]);
+    assert_eq!(
+        (quotes(&doc.pages[0]), quotes(&doc.pages[1])),
+        (vec![], vec!["The buyer pays rent."])
+    );
+    assert_eq!(doc.pages[0].spans[0].content, Content::Incomplete);
+    assert_eq!(doc.pages[1].spans[0].content, Content::Incomplete);
+}
+
+#[test]
+fn qa_marker_restarts_and_unanswered_tails() {
+    for clause in [
+        "1. Buyer pays.",
+        "(b) Term. Buyer pays.",
+        "ARTICLE IV. Fees. Buyer pays.",
+    ] {
+        let source = format!("Which terms apply?\n{clause}");
+        let catalog = build(&[&source]);
+        assert_eq!(quotes(&catalog.pages[0]), [clause]);
+        assert_eq!(catalog.pages[0].spans[0].content, Content::Incomplete);
+        let split = build(&["Which terms apply?", clause]);
+        assert_eq!(quotes(&split.pages[1]), [clause]);
+    }
+    let doc = build(&["Who pays?", "No.\nWho pays?", "No.\nRent is due."]);
+    assert!(doc.pages[..2].iter().all(|p| quotes(p).is_empty()));
+    assert_eq!(quotes(&doc.pages[2]), ["Rent is due."]);
+}
+
+#[test]
+fn qa_never_stitches_across_blocks_or_excluded_rows() {
+    let (doc, chunks) = block_pair("Is a deposit due?", "No.\nRent is due.");
+    let catalog = CatalogV1::build(&doc, &chunks).unwrap();
+    for page in &catalog.pages {
+        assert_eq!(quotes(page), ["Rent is due."]);
+    }
+    let first = format!("Is a deposit due?\n{IMPRINT}");
+    let second = format!("No.\nRent is due.\n{IMPRINT}");
+    let catalog = build(&[&first, &second]);
+    assert!(catalog.pages.iter().all(|p| removed(p) > 0));
+    assert!(quotes(&catalog.pages[0]).is_empty());
+    assert_eq!(quotes(&catalog.pages[1]), ["Rent is due."]);
+}
+
+#[test]
+fn qa_limit_applies_to_the_whole_pair() {
+    for n in [1999, 2000, 2001] {
+        let pair = format!("What?\r\n{}.", "é".repeat(n - 8));
+        assert_eq!(pair.chars().count(), n);
+        let doc = build(&[&pair]);
+        let spans = &doc.pages[0].spans;
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].bytes, 0..pair.len());
+        assert_eq!(
+            spans[0].content,
+            if n > 2000 {
+                Content::Oversize
+            } else {
+                Content::Exact(pair)
+            }
+        );
+    }
+}
+
+#[test]
+fn qa_inline_negative_before_numbered_questions() {
+    let reference = "Which item? No. 12.";
+    assert_eq!(quotes(&build(&[reference]).pages[0]), [reference]);
+    for join in [" ", "\n"] {
+        let source = format!("1. Is it paid? No.{join}2. Is it refundable? Yes.");
+        assert_eq!(
+            quotes(&build(&[&source]).pages[0]),
+            ["1. Is it paid? No.", "2. Is it refundable? Yes."]
+        );
+    }
+}
+
+#[test]
+fn qa_terminal_negative_and_unfinished_text() {
+    let pair = "Is a payment due? No.";
+    assert_eq!(quotes(&build(&[pair]).pages[0]), [pair]);
+    let open = "May I cancel?  Only with";
+    let doc = build(&[open]);
+    assert_eq!(doc.pages[0].spans.len(), 1);
+    assert_eq!(doc.pages[0].spans[0].bytes, 0..open.len());
+    assert_eq!(doc.pages[0].spans[0].content, Content::Incomplete);
+}
+
+#[test]
+fn qa_unfinished_heading_ends_the_question_context() {
+    // A new section starts before the break. Its reference is not an
+    // answer to the preceding question, so "No." cannot release a fragment.
+    let doc = build(&[
+        "Who pays?\n2. Fees.",
+        "No.\nTwelve applies. The buyer signs.",
+    ]);
+    assert!(quotes(&doc.pages[0]).is_empty());
+    assert_eq!(quotes(&doc.pages[1]), ["The buyer signs."]);
 }

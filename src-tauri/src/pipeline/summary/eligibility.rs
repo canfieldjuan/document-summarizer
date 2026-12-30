@@ -6,6 +6,7 @@ use unicode_properties::{
 pub(super) const VERSION: &str = "1.0.0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub(super) enum Omission {
     ScanNoise,
     DatePageStamp,

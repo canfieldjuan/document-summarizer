@@ -5380,14 +5380,22 @@ fn valid_source_span(span: &SourceSpan) -> bool {
     span.page_start > 0 && span.page_end >= span.page_start
 }
 
+fn runtime_identity_matches(
+    runtime: &dyn ModelRuntime,
+    response: &ModelResponse,
+    stage: PipelineStage,
+) -> bool {
+    response.runtime_id == runtime.runtime_id_for_stage(stage.clone())
+        && response.model_id == runtime.model_id_for_stage(stage)
+}
+
 fn validate_runtime_response(
     runtime: &dyn ModelRuntime,
     response: &ModelResponse,
     stage: PipelineStage,
 ) -> Result<(), PipelineFailure> {
     if response.text.trim().is_empty()
-        || response.runtime_id != runtime.runtime_id_for_stage(stage.clone())
-        || response.model_id != runtime.model_id_for_stage(stage.clone())
+        || !runtime_identity_matches(runtime, response, stage.clone())
     {
         return Err(stage_failure(
             stage,

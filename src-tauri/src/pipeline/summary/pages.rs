@@ -72,7 +72,7 @@ fn hard_paraphrase_valid(text: &str) -> bool {
         && completion_valid(text)
 }
 
-fn request_fits(context_tokens: u32, system: &str, serialized_user: &str) -> bool {
+pub(super) fn request_fits(context_tokens: u32, system: &str, serialized_user: &str) -> bool {
     system
         .chars()
         .count()
