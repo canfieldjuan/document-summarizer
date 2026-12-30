@@ -1937,3 +1937,41 @@ fn nested_ordinal_completed_unmarked_continuation_ends_the_list() {
     let doc = build(&["The warranty excludes:", "Fire damage.\n1. Payment is due."]);
     assert_eq!(quotes(&doc.pages[1]), ["1. Payment is due."]);
 }
+
+fn check_matching_parent_and_roman_child(first: &str, second: &str) {
+    let start = format!("{first} The warranty excludes:\n{first} Fire damage.");
+    let end = format!("{second} Flood damage.");
+    let whole = format!("{start}\n{end}");
+    let same = build(&[&whole]);
+    let split = build(&[&start, &end]);
+    assert_eq!(
+        (
+            quotes(&same.pages[0]),
+            quotes(&split.pages[0]),
+            quotes(&split.pages[1]),
+        ),
+        (vec![whole.as_str()], vec![start.as_str()], vec![]),
+    );
+}
+
+#[test]
+fn matching_parent_and_roman_child_lowercase() {
+    check_matching_parent_and_roman_child("(i)", "(ii)");
+}
+
+#[test]
+fn matching_parent_and_roman_child_uppercase() {
+    check_matching_parent_and_roman_child("(I)", "(II)");
+}
+
+#[test]
+fn open_lettered_item_can_start_a_roman_sublist() {
+    let first = "The warranty excludes:\n(c) Damage from:\n(i) Fire.";
+    let rest = "(ii) Flood.\n(d) Improper storage.";
+    let whole = format!("{first}\n{rest}");
+    let same = build(&[&whole]);
+    let split = build(&[first, rest]);
+    assert_eq!(quotes(&same.pages[0]), [whole.as_str()]);
+    assert_eq!(quotes(&split.pages[0]), [first]);
+    assert!(quotes(&split.pages[1]).is_empty());
+}

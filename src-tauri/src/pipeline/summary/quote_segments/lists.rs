@@ -215,15 +215,16 @@ impl Sequence {
                 return true;
             }
             if let Some(kind) = marker.child_kind() {
-                // A lettered child can disambiguate a Roman parent. Repeating
-                // the Roman opener itself is a restart, not a new child.
-                let open = path.clone().any(|level| {
-                    let active = match level.kind {
-                        Kind::Ambiguous => Kind::Roman,
-                        other => other,
-                    };
-                    active == kind && level.step(&marker, kind).is_some()
-                });
+                // The enclosing marker can match the first child. Only a
+                // list that already has an item can restart.
+                let open = !self.levels.is_empty()
+                    && path.clone().any(|level| {
+                        let active = match level.kind {
+                            Kind::Ambiguous => Kind::Roman,
+                            other => other,
+                        };
+                        active == kind && level.step(&marker, kind).is_some()
+                    });
                 if !open {
                     self.levels.push(Level { last: marker, kind });
                     return true;
