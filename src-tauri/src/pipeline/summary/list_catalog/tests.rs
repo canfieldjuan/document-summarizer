@@ -1341,6 +1341,7 @@ fn sequence_neutral_openings_keep_every_short_and_long_clause() {
         "The following terms apply:",
         "Terms and Conditions:",
         "TERMS:",
+        "Terms —",
         "Payment Terms:",
         "General Terms:",
         "The buyer agrees as follows:",
@@ -1475,7 +1476,6 @@ fn sequence_restart_and_new_styles_are_independent_on_either_page() {
     let mut failures = Vec::new();
     for restart in [
         "1. Buyer pays.",
-        "3. Seller ships.",
         "(a) Service begins.",
         "2) Rent is due.",
         "- Fees apply.",
@@ -1532,6 +1532,13 @@ fn sequence_negation_or_condition_blocks_the_neutral_exception() {
         "Excluding",
         "Exclude",
         "Excludes",
+        "Excluded",
+        "Exclusion",
+        "Exclusions",
+        "Restriction",
+        "Restrictions",
+        "Prohibited",
+        "Limitations",
         "Unless",
         "If",
         "Provided",
@@ -1543,7 +1550,7 @@ fn sequence_negation_or_condition_blocks_the_neutral_exception() {
         "Don’t",
     ] {
         let list = format!(
-            "{guard} these restrictions, the parties agree as follows:\n1. Buyer pays.\n2. Seller ships."
+            "{guard} these provisions, the parties agree as follows:\n1. Buyer pays.\n2. Seller ships."
         );
         let doc = build(&[&list]);
         let page = &doc.pages[0];
@@ -1566,9 +1573,16 @@ fn sequence_same_ordinal_rules_within_and_between_ranges() {
         ("(a)", "(b)", true),
         ("(a)", "(B)", false),
         ("(i)", "(II)", false),
-        ("(a)", "(e)", false),
+        ("(a)", "(e)", true),
+        ("(e)", "(a)", false),
+        ("(h)", "(i)", true),
+        ("(i)", "(j)", true),
+        ("1.", "3.", true),
+        ("3.", "2.", false),
+        ("(a)", "(ii)", false),
+        ("(ii)", "(a)", false),
         ("(i)", "(ii)", true),
-        ("(v)", "(vii)", false),
+        ("(v)", "(vii)", true),
         ("(x)", "(ix)", false),
         ("3.1.", "3.2.", true),
         ("3.1.", "4.2.", false),
@@ -1661,4 +1675,149 @@ fn sequence_unfinished_form_cannot_reach_through_an_independent_sentence() {
         ["Work continues.", "1. The buyer pays."]
     );
     assert_eq!(catalog.pages[0].spans[0].content, Content::Incomplete);
+}
+
+#[test]
+fn second_pass_skipped_ordinal_keeps_its_introduction() {
+    let first = "The seller is not responsible for:\n(a) Freight charges.\n(b) Sales taxes.";
+    let last = "(d) Storage fees.";
+    let source = format!("{first}\n{last}");
+    let doc = build(&[&source]);
+    let split = build(&[first, last]);
+    assert_eq!(
+        (quotes(&doc.pages[0]), quotes(&split.pages[1])),
+        (vec![source.as_str()], vec![])
+    );
+}
+
+#[test]
+fn second_pass_exclusion_heading_governs_its_items() {
+    let items = "- Paint damage.\n- Water damage.";
+    let mut failures = Vec::new();
+    for title in [
+        "Warranty Exclusions",
+        "EXCLUSIONS",
+        "Excluded Work",
+        "Exclusion",
+        "Restriction",
+        "Restrictions",
+        "Prohibited",
+        "Limitations",
+        "EXCLUSIONS:",
+    ] {
+        let source = format!("{title}\n{items}");
+        let doc = build(&[&source]);
+        let split = build(&[title, items]);
+        let numbered = build(&[title, "1. Paint damage.\n2. Water damage."]);
+        if !quotes(&numbered.pages[1]).is_empty()
+            || quotes(&doc.pages[0]) != [source.as_str()]
+            || !quotes(&split.pages[1]).is_empty()
+        {
+            failures.push(title);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn second_pass_unfinished_child_releases_enclosing_payment() {
+    let payment = "2. The buyer must pay.";
+    let mut failures = Vec::new();
+    for damage in ["Fire damage".to_owned(), "x".repeat(2001)] {
+        for ending in [";", ""] {
+            let first = format!(
+                "The parties agree as follows:\n1. The warranty excludes:\n(a) {damage}{ending}"
+            );
+            let source = format!("{first}\n{payment}");
+            let doc = build(&[&source]);
+            let split = build(&[&first, payment]);
+            if quotes(&doc.pages[0]) != [payment] || quotes(&split.pages[1]) != [payment] {
+                failures.push((
+                    damage.len(),
+                    ending,
+                    quotes(&doc.pages[0]).contains(&payment),
+                    quotes(&split.pages[1]).contains(&payment),
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn second_pass_empty_label_releases_each_clause() {
+    let mut failures = Vec::new();
+    for filler in [String::new(), "x".repeat(1050)] {
+        let payment = format!("2. Payment is due Friday{filler}.");
+        let signature = format!("3. The seller signs{filler}.");
+        let source = format!("Email:\n{payment}\n{signature}");
+        let doc = build(&[&source]);
+        if quotes(&doc.pages[0]) != [payment.as_str(), signature.as_str()] {
+            failures.push((filler.len(), quotes(&doc.pages[0]).len()));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn unfinished_item_needs_a_new_style_and_a_first_ordinal_to_nest() {
+    for (first, next, nests) in [
+        (
+            "1. The warranty excludes:\n(a) Fire;",
+            "1. New section applies.",
+            false,
+        ),
+        ("1. The warranty excludes:", "(d) Payment is due.", false),
+        (
+            "The warranty excludes:\n(a) Fire;",
+            "2. Payment is due.",
+            false,
+        ),
+        (
+            "The warranty excludes:\n(a) Fire;",
+            "(a) Fees apply.",
+            false,
+        ),
+        (
+            "The warranty excludes:\n(b) Fire;",
+            "(a) Fees apply.",
+            false,
+        ),
+        (
+            "The warranty excludes:\n2. Fire;",
+            "(iii) Fees apply.",
+            false,
+        ),
+        (
+            "The warranty excludes:\n(i) Fire;",
+            "(i) Fees apply.",
+            false,
+        ),
+        ("The warranty excludes:\n(a) Fire;", "(1) Damage.", true),
+        ("The warranty excludes:\n(a) Fire;", "- Damage.", true),
+        ("The warranty excludes:\n1. Fire;", "(a) Damage.", true),
+        ("The warranty excludes:\n1. Fire;", "(A) Damage.", true),
+        ("The warranty excludes:\n1. Fire;", "(i) Damage.", true),
+        ("The warranty excludes:\n1. Fire;", "(I) Damage.", true),
+    ] {
+        let source = format!("{first}\n{next}");
+        let same = build(&[&source]);
+        let split = build(&[first, next]);
+        if nests {
+            assert_eq!(quotes(&same.pages[0]), [source.as_str()]);
+            assert!(quotes(&split.pages[1]).is_empty());
+        } else {
+            assert_eq!(quotes(&same.pages[0]), [next], "{source}");
+            assert_eq!(quotes(&split.pages[1]), [next], "{source}");
+        }
+    }
+}
+
+#[test]
+fn complete_continuation_cannot_start_a_child_list() {
+    let doc = build(&[
+        "The policy excludes:\n1. Paint damage.",
+        "2. Water damage.\n(a) Buyer must pay.",
+    ]);
+    assert_eq!(quotes(&doc.pages[1]), ["(a) Buyer must pay."]);
 }

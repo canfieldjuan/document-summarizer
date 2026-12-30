@@ -20,10 +20,20 @@ pub(super) fn item(text: &str) -> Option<(Marker, &str)> {
 }
 
 impl Marker {
-    // A single Roman letter may also be an alphabetic ordinal (h, i, j).
-    fn follows(&self, prior: &Self) -> bool {
+    fn starts_level(&self) -> bool {
+        match self {
+            Self::Bullet(_) => true,
+            Self::Ordinal { number, .. } => {
+                matches!(number.rsplit('.').next(), Some("1" | "a" | "A" | "i" | "I"))
+            }
+        }
+    }
+
+    // None means a different style. Within a style, gaps continue the
+    // sequence but an equal or earlier ordinal ends it.
+    fn later(&self, prior: &Self, opens_child: bool) -> Option<bool> {
         let (a, b) = match (prior, self) {
-            (Self::Bullet(a), Self::Bullet(b)) => return a == b,
+            (Self::Bullet(a), Self::Bullet(b)) => return (a == b).then_some(true),
             (
                 Self::Ordinal {
                     delimiter: old,
@@ -34,30 +44,43 @@ impl Marker {
                     number: b,
                 },
             ) if old == new => (a.as_str(), b.as_str()),
-            _ => return false,
+            _ => return None,
         };
         if a.starts_with(|c: char| c.is_ascii_digit()) {
             let (parent, last) = a.rsplit_once('.').unwrap_or(("", a));
             let (other, next) = b.rsplit_once('.').unwrap_or(("", b));
-            return parent == other
-                && last
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|n| n.checked_add(1))
-                    .is_some_and(|n| next.parse::<u64>() == Ok(n));
+            let old = last.parse::<u64>().ok()?;
+            let new = next.parse::<u64>().ok()?;
+            return (parent == other).then_some(new > old);
         }
         if !b.as_bytes()[0].is_ascii_alphabetic()
             || a.as_bytes()[0].is_ascii_uppercase() != b.as_bytes()[0].is_ascii_uppercase()
         {
-            return false;
+            return None;
         }
-        matches!((a.as_bytes(), b.as_bytes()), ([x], [y]) if *x + 1 == *y)
-            || article_ordinal(&a.to_ascii_uppercase())
-                .is_some_and(|n| article_ordinal(&b.to_ascii_uppercase()) == Some(n + 1))
+        // (i) can start a Roman child of (a), or follow (h) as a letter.
+        if let ([x], [y]) = (a.as_bytes(), b.as_bytes()) {
+            if opens_child
+                && b.eq_ignore_ascii_case("i")
+                && article_ordinal(&a.to_ascii_uppercase()).is_none()
+            {
+                return None;
+            }
+            return Some(y > x);
+        }
+        let old = article_ordinal(&a.to_ascii_uppercase())?;
+        let new = article_ordinal(&b.to_ascii_uppercase())?;
+        Some(new > old)
     }
 }
 
-fn neutral(text: &str) -> bool {
+enum Introduction {
+    Governing,
+    Neutral,
+    Other,
+}
+
+fn introduction(text: &str) -> Introduction {
     let text = text.trim_end_matches([':', '-', '–', '—']).trim_end();
     let lower = text.to_lowercase();
     let words: Vec<_> = lower
@@ -76,6 +99,13 @@ fn neutral(text: &str) -> bool {
                     | "excluding"
                     | "exclude"
                     | "excludes"
+                    | "excluded"
+                    | "exclusion"
+                    | "exclusions"
+                    | "restriction"
+                    | "restrictions"
+                    | "prohibited"
+                    | "limitations"
                     | "unless"
                     | "if"
                     | "provided"
@@ -86,9 +116,9 @@ fn neutral(text: &str) -> bool {
         })
         || words.windows(2).any(|w| w == ["subject", "to"])
     {
-        return false;
+        return Introduction::Governing;
     }
-    matches!(
+    if matches!(
         words.as_slice(),
         [.., "agree" | "agrees", "as", "follows"]
             | [.., "agree" | "agrees", "to", "the", "following"]
@@ -106,22 +136,41 @@ fn neutral(text: &str) -> bool {
             | ["terms"]
             | ["terms", "and", "conditions"]
             | ["general" | "payment", "terms"]
-    )
+    ) {
+        Introduction::Neutral
+    } else {
+        Introduction::Other
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Sequence {
+    enclosing: Option<Marker>,
     levels: Vec<Marker>,
     opens_child: bool,
 }
 
 impl Sequence {
-    // Only an introducing clause may start a child. Otherwise a matching
-    // enclosing sequence pops all its children. A restart ends this list.
+    // The introducer's own level is outside this run. A return to any
+    // inner level closes its descendants, even after an unfinished item.
     fn advance(&mut self, marker: Marker) -> bool {
-        if let Some(depth) = self.levels.iter().rposition(|last| marker.follows(last)) {
+        let later = |last: &Marker| marker.later(last, self.opens_child);
+        if self.enclosing.as_ref().and_then(later).is_some() {
+            return false;
+        }
+        if let Some((depth, advances)) = self
+            .levels
+            .iter()
+            .enumerate()
+            .find_map(|(i, last)| later(last).map(|advances| (i, advances)))
+        {
+            if !advances {
+                return false;
+            }
             self.levels.truncate(depth);
-        } else if !self.opens_child {
+        } else if !self.opens_child
+            || (self.enclosing.is_some() || !self.levels.is_empty()) && !marker.starts_level()
+        {
             return false;
         }
         self.levels.push(marker);
@@ -148,23 +197,38 @@ pub(super) struct Run {
 pub(super) fn bind(source: &str, first: &mut Unit, rest: &[Unit], prior: Option<Sequence>) -> Run {
     let text = |u: &Unit| &source[u.start..u.end];
     let intro = text(first);
-    let mut needs_body = item(intro).is_some_and(|(_, body)| body.is_empty());
-    if prior.is_none() {
+    let opening = item(intro);
+    let mut needs_body = opening.as_ref().is_some_and(|(_, body)| body.is_empty());
+    let mut governing_heading = false;
+    let mut sequence = if let Some(sequence) = prior {
+        sequence
+    } else {
         if first.complete || needs_body {
             return Run::default();
         }
-        if neutral(intro) {
-            // Keep the opener recorded without making the next page depend on it.
-            return Run {
-                finished: true,
-                ..Run::default()
-            };
+        match introduction(intro) {
+            Introduction::Governing => {
+                // Only a heading can stand alone across a break without
+                // a colon or items. A condition in a form is not a heading.
+                governing_heading =
+                    eligibility::heading_title(intro, 1) || intro.chars().all(char::is_alphabetic);
+            }
+            Introduction::Neutral => {
+                return Run {
+                    finished: true,
+                    ..Run::default()
+                }
+            }
+            Introduction::Other if lone_label(intro) || eligibility::heading_title(intro, 1) => {
+                return Run::default();
+            }
+            Introduction::Other => {}
         }
-        if eligibility::heading_title(intro, 1) {
-            return Run::default();
+        Sequence {
+            enclosing: opening.map(|(marker, _)| marker),
+            ..Sequence::default()
         }
-    }
-    let mut sequence = prior.unwrap_or_default();
+    };
     sequence.opens_child = !first.complete && !needs_body;
     let mut consumed = 0;
     for (index, part) in rest.iter().enumerate() {
@@ -189,7 +253,7 @@ pub(super) fn bind(source: &str, first: &mut Unit, rest: &[Unit], prior: Option<
     let last = rest[..consumed].last().unwrap_or(first);
     let end = last.end;
     let finished = last.complete;
-    let open = !sequence.levels.is_empty() || intro.ends_with(':') && !lone_label(intro);
+    let open = !sequence.levels.is_empty() || governing_heading || intro.ends_with(':');
     first.complete = finished && source[first.start..end].chars().count() <= MAX_CLAIM_CHARACTERS;
     first.end = end;
     Run {
@@ -212,4 +276,10 @@ fn a_marker_on_its_own_is_a_prefix_for_the_heading_parser() {
     let run = bind(source, &mut marker, &rest, None);
     assert_eq!(run.consumed, 0);
     assert_eq!(marker.end, "1.".len());
+}
+
+#[test]
+fn a_phone_area_code_is_not_a_list_ordinal() {
+    assert!(item("(555) 555-0100").is_none());
+    assert!(item("(555) Payment is due.").is_some());
 }
