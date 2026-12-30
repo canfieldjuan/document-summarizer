@@ -1582,6 +1582,9 @@ fn sequence_same_ordinal_rules_within_and_between_ranges() {
         ("(a)", "(ii)", false),
         ("(ii)", "(a)", false),
         ("(i)", "(ii)", true),
+        ("(I)", "(II)", true),
+        ("(X)", "(XI)", true),
+        ("(1)", "(a)", false),
         ("(v)", "(vii)", true),
         ("(x)", "(ix)", false),
         ("3.1.", "3.2.", true),
@@ -1796,6 +1799,7 @@ fn unfinished_item_needs_a_new_style_and_a_first_ordinal_to_nest() {
         ("The warranty excludes:\n(a) Fire;", "(1) Damage.", true),
         ("The warranty excludes:\n(a) Fire;", "- Damage.", true),
         ("The warranty excludes:\n1. Fire;", "(a) Damage.", true),
+        ("The warranty excludes:\n1. Fire;", "(1) Damage.", true),
         ("The warranty excludes:\n1. Fire;", "(A) Damage.", true),
         ("The warranty excludes:\n1. Fire;", "(i) Damage.", true),
         ("The warranty excludes:\n1. Fire;", "(I) Damage.", true),
@@ -1820,4 +1824,116 @@ fn complete_continuation_cannot_start_a_child_list() {
         "2. Water damage.\n(a) Buyer must pay.",
     ]);
     assert_eq!(quotes(&doc.pages[1]), ["(a) Buyer must pay."]);
+}
+
+#[test]
+fn nested_ordinal_first_roman_item_keeps_its_lettered_introduction() {
+    let intro = "(c) The warranty excludes:";
+    let damage = "(i) Fire damage.";
+    let whole = format!("{intro}\n{damage}");
+    let same = build(&[&whole]);
+    let split = build(&[intro, damage]);
+    assert_eq!(
+        (quotes(&same.pages[0]), quotes(&split.pages[1])),
+        (vec![whole.as_str()], vec![])
+    );
+}
+
+#[test]
+fn nested_ordinal_children_stay_governed_until_the_parent_returns() {
+    let romans = ["(i)", "(ii)", "(iii)", "(iv)", "(v)", "(vi)"];
+    let letters = ["(a)", "(b)", "(c)"];
+    let mut failures = Vec::new();
+    for (parent, children, next) in [
+        ("(a)", &romans[..], "(b)"),
+        ("(b)", &romans, "(c)"),
+        ("(c)", &romans, "(d)"),
+        ("(d)", &romans, "(e)"),
+        ("(h)", &romans, "(i)"),
+        ("(l)", &romans, "(m)"),
+        ("3.", &romans, "4."),
+        ("(i)", &letters, "(ii)"),
+        ("(v)", &letters, "(vi)"),
+    ] {
+        let intro = format!("{parent} The warranty excludes:");
+        let items = children
+            .iter()
+            .map(|n| format!("{n} Fire damage."))
+            .collect::<Vec<_>>();
+        let payment = format!("{next} The buyer must pay.");
+        let list = format!("{intro}\n{}", items.join("\n"));
+        let whole = format!("{list}\n{payment}");
+        let doc = build(&[&whole]);
+        let first = format!("{intro}\n{}", items[..2].join("\n"));
+        let rest = format!("{}\n{payment}", items[2..].join("\n"));
+        let split = build(&[&first, &rest]);
+        for (part, page, expected) in [
+            (
+                "whole",
+                &doc.pages[0],
+                vec![list.as_str(), payment.as_str()],
+            ),
+            ("first", &split.pages[0], vec![first.as_str()]),
+            ("rest", &split.pages[1], vec![payment.as_str()]),
+        ] {
+            let observed = quotes(page);
+            if observed != expected {
+                let starts = observed
+                    .iter()
+                    .map(|s| s.split_whitespace().next().unwrap().to_owned())
+                    .collect::<Vec<_>>();
+                failures.push((parent, part, starts, observed.contains(&payment.as_str())));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn nested_ordinal_exact_beats_gap_then_inner_level_wins_ties() {
+    // (v) can be Roman five or the letter after (u).
+    for (parent, previous, stays_inside) in [
+        ("(u)", "(iv)", true),
+        ("(a)", "(iv)", true),
+        ("(u)", "(ii)", false),
+        ("(a)", "(ii)", true),
+    ] {
+        let first =
+            format!("{parent} The warranty excludes:\n(i) Fire damage.\n{previous} Water damage.");
+        let next = "(v) Storage costs.";
+        let text = format!("{first}\n{next}");
+        let whole = build(&[&text]);
+        let split = build(&[&first, next]);
+        if stays_inside {
+            assert_eq!(quotes(&whole.pages[0]), [text.as_str()], "{text}");
+            assert!(quotes(&split.pages[1]).is_empty(), "{text}");
+        } else {
+            assert_eq!(quotes(&whole.pages[0]), [first.as_str(), next], "{text}");
+            assert_eq!(quotes(&split.pages[1]), [next], "{text}");
+        }
+    }
+}
+
+#[test]
+fn nested_ordinal_settled_kinds_survive_ambiguous_siblings() {
+    for (prior, other) in [
+        ("(a) Smoke.\n(i) Paint.", "(ii) Rent is due."),
+        ("(i) Smoke.\n(j) Paint.\n(v) Fire.", "(vi) Rent is due."),
+        ("(i) Smoke.\n(ii) Paint.\n(v) Fire.", "(w) Rent is due."),
+        ("(i) Smoke.\n(v) Paint.\n(vi) Fire.", "(w) Rent is due."),
+        ("(i) Smoke.\n(v) Paint.\n(w) Fire.", "(vi) Rent is due."),
+        ("(x) Smoke.\n(xi) Paint.", "(y) Rent is due."),
+        ("(V) Smoke.\n(VII) Paint.", "(x) Rent is due."),
+    ] {
+        let first = format!("The policy excludes:\n{prior}");
+        let text = format!("{first}\n{other}");
+        let doc = build(&[&text]);
+        assert_eq!(quotes(&doc.pages[0]), [first.as_str(), other], "{text}");
+    }
+}
+
+#[test]
+fn nested_ordinal_completed_unmarked_continuation_ends_the_list() {
+    let doc = build(&["The warranty excludes:", "Fire damage.\n1. Payment is due."]);
+    assert_eq!(quotes(&doc.pages[1]), ["1. Payment is due."]);
 }

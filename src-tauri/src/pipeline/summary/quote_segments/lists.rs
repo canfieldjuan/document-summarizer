@@ -19,58 +19,112 @@ pub(super) fn item(text: &str) -> Option<(Marker, &str)> {
     (!eligibility::contact_value(row)).then_some((marker?, body))
 }
 
+// A level remembers its numbering across both gaps and retained ranges.
+// A printed single I, V or X may still be a letter until a sibling settles it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Bullet,
+    Decimal,
+    Letter,
+    Roman,
+    Ambiguous,
+}
+
+struct Level {
+    last: Marker,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Restart,
+    Gap,
+    Exact,
+}
+
 impl Marker {
-    fn starts_level(&self) -> bool {
-        match self {
-            Self::Bullet(_) => true,
-            Self::Ordinal { number, .. } => {
-                matches!(number.rsplit('.').next(), Some("1" | "a" | "A" | "i" | "I"))
-            }
-        }
+    fn open(self) -> Level {
+        let kind = match &self {
+            Self::Bullet(_) => Kind::Bullet,
+            Self::Ordinal { number, .. } => match number.as_bytes() {
+                [b'0'..=b'9', ..] => Kind::Decimal,
+                [b'i' | b'I' | b'v' | b'V' | b'x' | b'X'] => Kind::Ambiguous,
+                [_] => Kind::Letter,
+                _ => Kind::Roman,
+            },
+        };
+        Level { last: self, kind }
     }
 
-    // None means a different style. Within a style, gaps continue the
-    // sequence but an equal or earlier ordinal ends it.
-    fn later(&self, prior: &Self, opens_child: bool) -> Option<bool> {
-        let (a, b) = match (prior, self) {
-            (Self::Bullet(a), Self::Bullet(b)) => return (a == b).then_some(true),
+    fn child_kind(&self) -> Option<Kind> {
+        match self {
+            Self::Bullet(_) => Some(Kind::Bullet),
+            Self::Ordinal { number, .. } => match number.rsplit('.').next()? {
+                "1" => Some(Kind::Decimal),
+                "a" | "A" => Some(Kind::Letter),
+                "i" | "I" => Some(Kind::Roman),
+                _ => None,
+            },
+        }
+    }
+}
+
+impl Level {
+    fn step(&self, next: &Marker, kind: Kind) -> Option<Step> {
+        let (a, b) = match (&self.last, next) {
+            (Marker::Bullet(a), Marker::Bullet(b)) => return (a == b).then_some(Step::Exact),
             (
-                Self::Ordinal {
+                Marker::Ordinal {
                     delimiter: old,
                     number: a,
                 },
-                Self::Ordinal {
+                Marker::Ordinal {
                     delimiter: new,
                     number: b,
                 },
             ) if old == new => (a.as_str(), b.as_str()),
             _ => return None,
         };
-        if a.starts_with(|c: char| c.is_ascii_digit()) {
+        let (old, new) = if kind == Kind::Decimal {
             let (parent, last) = a.rsplit_once('.').unwrap_or(("", a));
             let (other, next) = b.rsplit_once('.').unwrap_or(("", b));
-            let old = last.parse::<u64>().ok()?;
-            let new = next.parse::<u64>().ok()?;
-            return (parent == other).then_some(new > old);
-        }
-        if !b.as_bytes()[0].is_ascii_alphabetic()
-            || a.as_bytes()[0].is_ascii_uppercase() != b.as_bytes()[0].is_ascii_uppercase()
-        {
-            return None;
-        }
-        // (i) can start a Roman child of (a), or follow (h) as a letter.
-        if let ([x], [y]) = (a.as_bytes(), b.as_bytes()) {
-            if opens_child
-                && b.eq_ignore_ascii_case("i")
-                && article_ordinal(&a.to_ascii_uppercase()).is_none()
+            if parent != other {
+                return None;
+            }
+            (last.parse::<u64>().ok()?, next.parse::<u64>().ok()?)
+        } else {
+            if !b.as_bytes()[0].is_ascii_alphabetic()
+                || a.as_bytes()[0].is_ascii_uppercase() != b.as_bytes()[0].is_ascii_uppercase()
             {
                 return None;
             }
-            return Some(y > x);
+            if kind == Kind::Letter {
+                let [y] = b.as_bytes() else { return None };
+                (u64::from(a.as_bytes()[0]), u64::from(*y))
+            } else {
+                let roman = |n: &str| article_ordinal(&n.to_ascii_uppercase()).map(u64::from);
+                (roman(a)?, roman(b)?)
+            }
+        };
+        Some(match new.checked_sub(old) {
+            Some(1) => Step::Exact,
+            Some(2..) => Step::Gap,
+            _ => Step::Restart,
+        })
+    }
+
+    fn successor(&self, next: &Marker) -> Option<(Step, Kind)> {
+        if self.kind != Kind::Ambiguous {
+            return Some((self.step(next, self.kind)?, self.kind));
         }
-        let old = article_ordinal(&a.to_ascii_uppercase())?;
-        let new = article_ordinal(&b.to_ascii_uppercase())?;
-        Some(new > old)
+        let letter = self.step(next, Kind::Letter);
+        let roman = self.step(next, Kind::Roman);
+        let kind = match letter.cmp(&roman) {
+            std::cmp::Ordering::Greater => Kind::Letter,
+            std::cmp::Ordering::Less => Kind::Roman,
+            std::cmp::Ordering::Equal => Kind::Ambiguous,
+        };
+        Some((letter.max(roman)?, kind))
     }
 }
 
@@ -145,35 +199,51 @@ fn introduction(text: &str) -> Introduction {
 
 #[derive(Default)]
 pub(super) struct Sequence {
-    enclosing: Option<Marker>,
-    levels: Vec<Marker>,
+    enclosing: Option<Level>,
+    levels: Vec<Level>,
     opens_child: bool,
 }
 
 impl Sequence {
-    // The introducer's own level is outside this run. A return to any
-    // inner level closes its descendants, even after an unfinished item.
+    // An unnumbered introduction may start mid-list. A nested level
+    // needs a first marker in a style that is not already open.
     fn advance(&mut self, marker: Marker) -> bool {
-        let later = |last: &Marker| marker.later(last, self.opens_child);
-        if self.enclosing.as_ref().and_then(later).is_some() {
-            return false;
-        }
-        if let Some((depth, advances)) = self
-            .levels
-            .iter()
-            .enumerate()
-            .find_map(|(i, last)| later(last).map(|advances| (i, advances)))
-        {
-            if !advances {
-                return false;
+        let path = self.enclosing.iter().chain(&self.levels);
+        if self.opens_child {
+            if self.enclosing.is_none() && self.levels.is_empty() {
+                self.levels.push(marker.open());
+                return true;
             }
-            self.levels.truncate(depth);
-        } else if !self.opens_child
-            || (self.enclosing.is_some() || !self.levels.is_empty()) && !marker.starts_level()
-        {
-            return false;
+            if let Some(kind) = marker.child_kind() {
+                // A lettered child can disambiguate a Roman parent. Repeating
+                // the Roman opener itself is a restart, not a new child.
+                let open = path.clone().any(|level| {
+                    let active = match level.kind {
+                        Kind::Ambiguous => Kind::Roman,
+                        other => other,
+                    };
+                    active == kind && level.step(&marker, kind).is_some()
+                });
+                if !open {
+                    self.levels.push(Level { last: marker, kind });
+                    return true;
+                }
+            }
         }
-        self.levels.push(marker);
+        // max_by_key chooses the last tie. Walking outside in gives the
+        // deepest exact successor priority, then the deepest forward gap.
+        let best = path
+            .enumerate()
+            .filter_map(|(depth, level)| Some((depth, level.successor(&marker)?)))
+            .max_by_key(|(_, (step, _))| *step);
+        let Some((depth, (Step::Exact | Step::Gap, kind))) = best else {
+            return false;
+        };
+        let Some(index) = depth.checked_sub(usize::from(self.enclosing.is_some())) else {
+            return false; // The enclosing clause resumes outside this unit.
+        };
+        self.levels.truncate(index);
+        self.levels.push(Level { last: marker, kind });
         true
     }
 
@@ -225,7 +295,7 @@ pub(super) fn bind(source: &str, first: &mut Unit, rest: &[Unit], prior: Option<
             Introduction::Other => {}
         }
         Sequence {
-            enclosing: opening.map(|(marker, _)| marker),
+            enclosing: opening.map(|(marker, _)| marker.open()),
             ..Sequence::default()
         }
     };
