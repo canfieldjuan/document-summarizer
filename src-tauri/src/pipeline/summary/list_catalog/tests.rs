@@ -1161,7 +1161,6 @@ fn governing_list_nested_items_and_inline_markers_stay_in_one_range() {
         "The policy excludes:\n(1) Freight.\n(2) Sales taxes.",
         "The policy excludes:\n1) Freight.\n2) Sales taxes.",
         "The policy excludes: (i) freight. (ii) taxes.",
-        "The parties agree as follows:\n1. Buyer pays.\n2. Seller ships.",
     ] {
         let source = format!("Fees apply. {list} Rent is due Friday.");
         let doc = build(&[&source]);
@@ -1327,4 +1326,339 @@ fn governing_list_neutral_inline_bullets_remain_independent_over_limit() {
     let source = format!("The parties agree as follows: {first} {second}");
     let doc = build(&[&source]);
     assert_eq!(quotes(&doc.pages[0]), [first, second]);
+}
+
+#[test]
+fn sequence_neutral_openings_keep_every_short_and_long_clause() {
+    let mut failures = Vec::new();
+    for intro in [
+        "The parties agree as follows:",
+        "NOW, THEREFORE, the parties agree as follows:",
+        "The parties hereto agree as follows:",
+        "Buyer and Seller agree as follows:",
+        "The parties agree to the following terms:",
+        "In consideration of the mutual promises, the parties agree as follows:",
+        "The following terms apply:",
+        "Terms and Conditions:",
+        "TERMS:",
+        "Payment Terms:",
+        "General Terms:",
+        "The buyer agrees as follows:",
+        "Seller agrees to the following:",
+        "The following terms and conditions apply:",
+    ] {
+        for count in [3, 60] {
+            let clauses = (1..=count)
+                .map(|n| format!("{n}. The buyer must pay invoice {n} today."))
+                .collect::<Vec<_>>();
+            let text = format!("{intro}\n{}", clauses.join("\n"));
+            let doc = build(&[&text]);
+            let actual = quotes(&doc.pages[0]);
+            if actual != clauses {
+                failures.push((intro, count, actual.len()));
+            }
+        }
+    }
+    let doc=build(&["Fees apply. The parties agree as follows:\n1. Buyer pays.\n2. Seller ships. Rent is due Friday."]);
+    assert_eq!(
+        (failures, quotes(&doc.pages[0])),
+        (
+            vec![],
+            vec![
+                "Fees apply.",
+                "1. Buyer pays.",
+                "2. Seller ships.",
+                "Rent is due Friday."
+            ]
+        )
+    );
+}
+
+#[test]
+fn sequence_neutral_terms_do_not_carry_across_pages() {
+    let mut failures = Vec::new();
+    for intro in [
+        "The parties agree as follows:",
+        "NOW, THEREFORE, the parties agree as follows:",
+        "Terms and Conditions:",
+    ] {
+        let source = format!("{intro}\n1. Buyer pays.\n2. Seller ships.");
+        let doc = build(&[
+            &source,
+            "3. Fees apply.\n4. Taxes apply.",
+            "5. Seller signs.\n6. Buyer accepts.",
+        ]);
+        for (p, expected) in [
+            ["1. Buyer pays.", "2. Seller ships."],
+            ["3. Fees apply.", "4. Taxes apply."],
+            ["5. Seller signs.", "6. Buyer accepts."],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let actual = quotes(&doc.pages[p]);
+            if actual != *expected {
+                failures.push((intro, p + 1, actual.join(" | ")));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn sequence_governed_intervening_text_is_retained_through_the_next_item() {
+    let mut failures = Vec::new();
+    for list in [
+        "The tenant shall not:\n1. Smoke indoors. Violations are fined.\n2. Sublet the unit.",
+        "The warranty does not cover:\n- Paint damage. This includes scratches.\n- Water damage.",
+        "The policy excludes:\n(a) Fire. This includes sparks. Ash counts too.\n(b) Water.",
+    ] {
+        let source = format!("{list}\nRent is due Friday.");
+        let doc = build(&[&source]);
+        let actual = quotes(&doc.pages[0]);
+        if actual != [list, "Rent is due Friday."] {
+            failures.push(actual.join(" | "));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn sequence_lead_in_before_a_marker_needs_no_colon() {
+    let mut failures = Vec::new();
+    for list in [
+        "The tenant shall not\n1. Smoke indoors.\n2. Sublet the unit.",
+        "The tenant shall not -\n(a) Smoke indoors.\n(b) Sublet the unit.",
+        "The seller is not responsible for\n\n• Freight.\n• Taxes.",
+    ] {
+        let source = format!("{list}\nRent is due Friday.");
+        let doc = build(&[&source]);
+        let actual = quotes(&doc.pages[0]);
+        if actual != [list, "Rent is due Friday."] {
+            failures.push(actual.join(" | "));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn sequence_nested_exclusion_ends_before_the_parent_resumes() {
+    let mut failures = Vec::new();
+    for n in [5, 2001] {
+        let inner = format!("1. The warranty excludes:\n(a) {}.", "x".repeat(n));
+        let payment = "2. The buyer must pay.";
+        let source = format!("The parties agree as follows:\n{inner}\n{payment}");
+        let doc = build(&[&source]);
+        let actual = quotes(&doc.pages[0]);
+        let expected = if n > 2000 {
+            vec![payment]
+        } else {
+            vec![inner.as_str(), payment]
+        };
+        if actual != expected {
+            failures.push((n, actual.len(), actual.contains(&payment)));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn sequence_empty_label_does_not_swallow_the_next_page() {
+    let payment = "2. Payment is due Friday.";
+    assert_eq!(quotes(&build(&["Email:", payment]).pages[1]), [payment]);
+    assert!(quotes(&build(&["The policy excludes:", payment]).pages[1]).is_empty());
+}
+
+#[test]
+fn sequence_restart_and_new_styles_are_independent_on_either_page() {
+    let list = "The tenant shall not:\n1. Smoke indoors.";
+    let mut failures = Vec::new();
+    for restart in [
+        "1. Buyer pays.",
+        "3. Seller ships.",
+        "(a) Service begins.",
+        "2) Rent is due.",
+        "- Fees apply.",
+        "ARTICLE IV. Taxes apply.",
+    ] {
+        let source = format!("{list}\n{restart}");
+        let doc = build(&[&source]);
+        let next = build(&[list, restart]);
+        if quotes(&doc.pages[0]) != [list, restart] || quotes(&next.pages[1]) != [restart] {
+            failures.push((
+                restart,
+                quotes(&doc.pages[0]).len(),
+                quotes(&next.pages[1]).len(),
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn sequence_style_and_nested_ownership_survive_a_page_break() {
+    let switched = build(&["The policy excludes:\n(i) Fire damage.", "(2) Buyer pays."]);
+    let neutral = build(&[
+        "The parties agree as follows:",
+        "- Buyer pays.\n- Seller ships.",
+    ]);
+    let nested = build(&[
+        "The tenant shall not:\n1. Make changes:",
+        "(a) Change locks.\n2. Sublet the unit.\nRent is due Friday.",
+    ]);
+    assert_eq!(
+        (
+            quotes(&switched.pages[1]),
+            quotes(&neutral.pages[1]),
+            quotes(&nested.pages[1])
+        ),
+        (
+            vec!["(2) Buyer pays."],
+            vec!["- Buyer pays.", "- Seller ships."],
+            vec!["Rent is due Friday."]
+        )
+    );
+}
+
+#[test]
+fn sequence_negation_or_condition_blocks_the_neutral_exception() {
+    let mut failures = Vec::new();
+    for guard in [
+        "No",
+        "Not",
+        "Never",
+        "Cannot",
+        "Except",
+        "Excluding",
+        "Exclude",
+        "Excludes",
+        "Unless",
+        "If",
+        "Provided",
+        "Conditional",
+        "Without",
+        "Only",
+        "Subject to",
+        "Don't",
+        "Don’t",
+    ] {
+        let list = format!(
+            "{guard} these restrictions, the parties agree as follows:\n1. Buyer pays.\n2. Seller ships."
+        );
+        let doc = build(&[&list]);
+        let page = &doc.pages[0];
+        let detached = matches!(guard, "Except" | "Unless" | "Provided" | "Subject to");
+        let expected = if detached {
+            Content::Incomplete
+        } else {
+            Content::Exact(list.clone())
+        };
+        if page.spans[0].bytes != (0..list.len()) || page.spans[0].content != expected {
+            failures.push(guard);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn sequence_same_ordinal_rules_within_and_between_ranges() {
+    for (initial, next, continues) in [
+        ("(a)", "(b)", true),
+        ("(a)", "(B)", false),
+        ("(i)", "(II)", false),
+        ("(a)", "(e)", false),
+        ("(i)", "(ii)", true),
+        ("(v)", "(vii)", false),
+        ("(x)", "(ix)", false),
+        ("3.1.", "3.2.", true),
+        ("3.1.", "4.2.", false),
+        ("2.", "3)", false),
+        ("-", "-", true),
+        ("-", "*", false),
+        ("•", "3.", false),
+        ("(1)", "2)", false),
+    ] {
+        let first = format!("The seller is not responsible for:\n{initial} Delivery delays.");
+        let second = format!("{next} Freight charges.");
+        let whole = format!("{first}\n{second}");
+        let merged = build(&[&whole]);
+        let pages = build(&[&first, &second]);
+        if continues {
+            assert_eq!(quotes(&merged.pages[0]), [whole.as_str()], "{whole}");
+            assert!(quotes(&pages.pages[1]).is_empty(), "{whole}");
+        } else {
+            assert_eq!(quotes(&merged.pages[0]), [&first, &second], "{whole}");
+            assert_eq!(quotes(&pages.pages[1]), [second.as_str()], "{whole}");
+        }
+    }
+}
+
+#[test]
+fn sequence_named_section_and_heading_are_boundaries() {
+    let start = "The tenant shall not:\n1. Smoke indoors.";
+    let clause = "ARTICLE IV. Service begins tomorrow.";
+    let next = "2. Seller ships.";
+    let source = format!("{start}\n{clause}\n{next}");
+    assert_eq!(quotes(&build(&[&source]).pages[0]), [start, clause, next]);
+    let independent = "1. Buyer pays.\n2. Seller ships.";
+    let title = format!("Repair Schedule\n{independent}");
+    assert_eq!(quotes(&build(&[&title]).pages[0]), ["1. Buyer pays.", next]);
+}
+
+#[test]
+fn sequence_grandchildren_end_when_the_parent_resumes() {
+    let list="The tenant shall not:\n1. Make changes:\n(a) Attach fixtures:\n(i) Light switches.\n(b) Repaint walls.\n2. Sublet the unit.";
+    let other = "(c) Tenant pays.";
+    let text = format!("{list}\n{other}");
+    assert_eq!(quotes(&build(&[&text]).pages[0]), [list, other]);
+    let doc = build(&[
+        "The tenant shall not:\n1. Make changes:\n(a) Change locks.",
+        "(b) Repaint walls.\n2. Sublet the unit.\nRent is due Friday.",
+    ]);
+    assert_eq!(quotes(&doc.pages[1]), ["Rent is due Friday."]);
+}
+
+#[test]
+fn sequence_wrapped_marker_takes_only_its_own_body() {
+    let wrapped = "The tenant shall not:\n1.\n\nSmoke indoors.";
+    let rent = "Rent is due Friday.";
+    let text = format!("{wrapped}\n{rent}");
+    assert_eq!(quotes(&build(&[&text]).pages[0]), [wrapped, rent]);
+    let new_section = "ARTICLE IV. Service begins tomorrow.";
+    let doc = build(&["The tenant shall not:\n1.", new_section]);
+    assert_eq!(quotes(&doc.pages[1]), [new_section]);
+
+    let fresh = "(a) The buyer pays.";
+    let first = "The tenant shall not:\n1.";
+    let text = format!("{first}\n{fresh}");
+    assert_eq!(quotes(&build(&[&text]).pages[0]), [fresh]);
+    let page = format!("2.\n{fresh}");
+    let doc = build(&["The tenant shall not:\n1. Smoke indoors.", &page]);
+    assert_eq!(quotes(&doc.pages[1]), [fresh]);
+}
+
+#[test]
+fn sequence_bare_marker_is_not_an_introduction_and_decimal_is_not_a_bullet() {
+    let title = "1.\n\nDelivery Terms.";
+    let text = format!("{title} Service begins tomorrow. Fees apply.");
+    assert_eq!(
+        quotes(&build(&[&text]).pages[0]),
+        [&format!("{title} Service begins tomorrow."), "Fees apply."]
+    );
+    let list = "The tenant shall not:\n* Smoke indoors.";
+    let section = "3.2 The buyer pays.";
+    let source = format!("{list}\n{section}");
+    assert_eq!(quotes(&build(&[&source]).pages[0]), [list, section]);
+}
+
+#[test]
+fn sequence_unfinished_form_cannot_reach_through_an_independent_sentence() {
+    let form = "Payment: $10\nUnless the seller agrees";
+    let text = format!("{form}\n\nWork continues.\n1. The buyer pays.");
+    let catalog = build(&[&text]);
+    assert_eq!(
+        quotes(&catalog.pages[0]),
+        ["Work continues.", "1. The buyer pays."]
+    );
+    assert_eq!(catalog.pages[0].spans[0].content, Content::Incomplete);
 }
