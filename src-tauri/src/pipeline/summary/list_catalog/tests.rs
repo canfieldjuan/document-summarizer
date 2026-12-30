@@ -1113,3 +1113,218 @@ fn qa_unfinished_heading_ends_the_question_context() {
     assert!(quotes(&doc.pages[0]).is_empty());
     assert_eq!(quotes(&doc.pages[1]), ["The buyer signs."]);
 }
+
+#[test]
+fn governing_list_keeps_the_intro_and_stops_at_the_next_sentence() {
+    let mut failures = Vec::new();
+    for list in [
+        "The tenant shall not:\n1. Smoke indoors.\n2. Sublet the unit.",
+        "The seller is not responsible for:\n(a) Freight charges.\n(b) Sales taxes.",
+        "The warranty does not cover:\n- Paint damage.\n- Water damage.",
+        "The tenant shall not:\n1. Smoke indoors;\n2. Sublet the unit.",
+    ] {
+        for tail in ["", "\nRent is due Friday."] {
+            let text = format!("{list}{tail}");
+            let catalog = build(&[&text]);
+            let actual = quotes(&catalog.pages[0]);
+            let mut expected = vec![list];
+            if !tail.is_empty() {
+                expected.push(tail.trim());
+            }
+            if actual != expected {
+                failures.push(format!("{text:?} gave {actual:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn governing_list_does_not_release_a_continuation_on_another_page() {
+    let doc = build(&[
+        "The tenant shall not:\n1. Smoke indoors.",
+        "2. Sublet the unit.\n3. Change locks.\nRent is due Friday.",
+    ]);
+    assert_eq!(quotes(&doc.pages[1]), ["Rent is due Friday."]);
+}
+
+#[test]
+fn governing_list_nested_items_and_inline_markers_stay_in_one_range() {
+    for list in [
+        "The tenant shall not:\n1. Install any of the following:\n(a) Exterior locks.\n(b) Metal doors.\n2. Remove fixtures.",
+        "The tenant shall not: 1. Smoke indoors. 2. Sublet the unit.",
+        "The tenant shall not:\n\nA. Smoke indoors.\n\nB. Sublet the unit.",
+        "The policy excludes:\n• Fire.\n• Flood.",
+        "The policy excludes:\n* Fire.\n* Flood.",
+        "The policy excludes:\n– Fire.\n– Flood.",
+        "The policy excludes:\n— Fire.\n— Flood.",
+        "The policy excludes:\n(1) Freight.\n(2) Sales taxes.",
+        "The policy excludes:\n1) Freight.\n2) Sales taxes.",
+        "The policy excludes: (i) freight. (ii) taxes.",
+        "The parties agree as follows:\n1. Buyer pays.\n2. Seller ships.",
+    ] {
+        let source = format!("Fees apply. {list} Rent is due Friday.");
+        let doc = build(&[&source]);
+        assert_eq!(
+            quotes(&doc.pages[0]), ["Fees apply.", list, "Rent is due Friday."], "{source}"
+        );
+    }
+}
+
+#[test]
+fn governing_list_limit_counts_the_intro_whitespace_and_all_items() {
+    for length in [1999, 2000, 2001] {
+        let prefix = "The warranty excludes:\r\n- Fire damage.\r\n- ";
+        let list = format!("{prefix}{}.", "é".repeat(length - prefix.len() - 1));
+        let text = format!("{list}\nRent is due Friday.");
+        let doc = build(&[&text]);
+        let page = &doc.pages[0];
+        assert_eq!(page.spans[0].bytes, 0..list.len());
+        if length > 2000 {
+            assert_eq!(page.spans[0].content, Content::Incomplete);
+            assert_eq!(quotes(page), ["Rent is due Friday."]);
+        } else {
+            assert_eq!(quotes(page), [&list, "Rent is due Friday."]);
+        }
+    }
+}
+
+#[test]
+fn governing_list_long_neutral_agreement_preserves_each_independent_clause() {
+    let clauses = (1..=100)
+        .map(|n| format!("{n}. The buyer must pay invoice {n} today."))
+        .collect::<Vec<_>>();
+    let body = clauses.join("\n");
+    assert!(body.chars().count() > 2000);
+    for intro in [
+        "The parties agree as follows:",
+        "THE PARTIES\nHEREBY AGREE AS FOLLOWS:",
+    ] {
+        let source = format!("{intro}\n{body}");
+        let doc = build(&[&source]);
+        assert_eq!(quotes(&doc.pages[0]), clauses, "{intro}");
+    }
+    for intro in [
+        "The tenant shall not:",
+        "Unless waived, the parties agree as follows:",
+        "The parties do not agree as follows:",
+    ] {
+        let source = format!("{intro}\n{body}");
+        let doc = build(&[&source]);
+        let page = &doc.pages[0];
+        assert!(quotes(page).is_empty(), "{intro}");
+        assert_eq!(page.spans[0].content, Content::Incomplete);
+        assert_eq!(page.spans[0].bytes, 0..source.len());
+    }
+}
+
+#[test]
+fn governing_list_marker_and_unfinished_item_cannot_close_a_unit() {
+    for list in [
+        "The tenant shall not:\n1.",
+        "The tenant shall not:\n1. Smoke indoors.\n2.",
+        "The tenant shall not:\n1. Smoke indoors.\n2. Sublet",
+    ] {
+        let doc = build(&[list]);
+        assert!(quotes(&doc.pages[0]).is_empty(), "{list}");
+        assert_eq!(doc.pages[0].spans[0].content, Content::Incomplete);
+    }
+}
+
+#[test]
+fn governing_list_plain_colons_and_new_sections_do_not_create_items() {
+    for plain in [
+        "Price: 2.50 per unit.",
+        "Work begins at 10:30 tomorrow.",
+        "The schedule reads: Work resumes tomorrow.",
+    ] {
+        let source = format!("{plain} Rent is due Friday.");
+        assert_eq!(
+            quotes(&build(&[&source]).pages[0]),
+            [plain, "Rent is due Friday."]
+        );
+    }
+    let list = "The policy excludes:\n- Water damage.";
+    let clause = "ARTICLE IV. Payment is due Friday.";
+    let source = format!("{list}\n{clause}");
+    assert_eq!(quotes(&build(&[&source]).pages[0]), [list, clause]);
+}
+
+#[test]
+fn governing_list_completed_continuation_ends_at_the_page_edge() {
+    let doc = build(&[
+        "The policy excludes:",
+        "(a) Fire damage.",
+        "(b) Water damage.",
+        "Rent is due Friday.",
+        "2. The seller pays.",
+    ]);
+    for page in &doc.pages[..3] {
+        assert!(quotes(page).is_empty());
+        assert_eq!(page.spans[0].content, Content::Incomplete);
+    }
+    assert_eq!(quotes(&doc.pages[3]), ["Rent is due Friday."]);
+    assert_eq!(quotes(&doc.pages[4]), ["2. The seller pays."]);
+}
+
+#[test]
+fn governing_list_marker_wrap_and_date_boundaries() {
+    let pages = build(&[
+        "The tenant shall not:\n1.",
+        "Smoke indoors.\n2. Sublet the unit.\nRent is due Friday.",
+    ]);
+    let dated = "The policy excludes:\n1. Losses after June 3, 2024.";
+    let wrapped = "The tenant shall not:\n1. Smoke indoors\n2. Sublet the unit.";
+    let rent = "Rent is due Friday.";
+    let date = build(&[&format!("{dated}\n{rent}")]);
+    let lines = build(&[&format!("{wrapped}\n{rent}")]);
+    assert_eq!(
+        (
+            quotes(&pages.pages[1]),
+            quotes(&date.pages[0]),
+            quotes(&lines.pages[0])
+        ),
+        (vec![rent], vec![dated, rent], vec![wrapped, rent])
+    );
+}
+
+#[test]
+fn governing_list_state_ends_before_later_independent_text() {
+    let list = "The policy excludes:\n(a) Fire damage.";
+    let clause = "2. The seller pays.";
+    let next = "3. The buyer signs.";
+    let rent = "Rent is due Friday.";
+    let page = format!("(b) Water damage.\n{rent}\n{clause}");
+    let doc = build(&[list, &page, next]);
+    assert_eq!(quotes(&doc.pages[1]), [rent, clause]);
+    assert_eq!(quotes(&doc.pages[2]), [next]);
+
+    let doc = build(&[
+        &format!("{list}\nThe buyer agrees to"),
+        "provide notice. Rent is due Friday.",
+    ]);
+    assert_eq!(quotes(&doc.pages[0]), [list]);
+    assert_eq!(quotes(&doc.pages[1]), [rent]);
+
+    let long = format!("{list}\n(b) {}.", "x".repeat(2000));
+    let doc = build(&[&long, rent]);
+    assert!(quotes(&doc.pages[0]).is_empty());
+    assert_eq!(quotes(&doc.pages[1]), [rent]);
+}
+
+#[test]
+fn governing_list_preserves_inline_semicolons_and_following_dotted_sections() {
+    let list = "The policy excludes: 1. Fire damage; 2. Water damage.";
+    let section = "3.2 The seller pays.";
+    let source = format!("{list}\n{section}");
+    assert_eq!(quotes(&build(&[&source]).pages[0]), [list, section]);
+}
+
+#[test]
+fn governing_list_neutral_inline_bullets_remain_independent_over_limit() {
+    let first = format!("• buyer pays for {}.", "x".repeat(1200));
+    let second = format!("• seller supplies {}.", "y".repeat(1200));
+    let source = format!("The parties agree as follows: {first} {second}");
+    let doc = build(&[&source]);
+    assert_eq!(quotes(&doc.pages[0]), [first, second]);
+}
