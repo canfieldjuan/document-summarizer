@@ -5,6 +5,9 @@ use super::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(test)]
+mod lists;
+
 // These are source ranges, never rewritten text. An unavailable range is retained
 // until packing so nothing on either side can silently absorb or hide its loss.
 struct Unit {
@@ -159,6 +162,7 @@ enum RangeEnd {
 #[cfg(test)]
 pub(super) struct ListBoundaries<'a> {
     prior: RangeEnd,
+    open_list: Option<lists::Sequence>,
     repeated: std::collections::HashSet<(&'a str, usize)>,
 }
 
@@ -186,6 +190,7 @@ impl<'a> ListBoundaries<'a> {
         }
         Self {
             prior: RangeEnd::Independent,
+            open_list: None,
             repeated,
         }
     }
@@ -200,16 +205,20 @@ impl<'a> ListBoundaries<'a> {
         let source = &block.text[range.clone()];
         let opening = source.trim_start();
         let mut after_question = matches!(self.prior, RangeEnd::Question);
-        let carry = match self.prior {
-            RangeEnd::Independent => false,
-            RangeEnd::Question | RangeEnd::Unfinished => !section_start(opening),
-            // The label and address can interrupt a governing condition.
-            // Require evidence from the next range before releasing it.
-            RangeEnd::WrappedContact => !clause_marker(opening)
-                .is_some_and(|(rest, _)| rest.starts_with(char::is_uppercase)),
-        };
-        let mut result: Vec<Unit> = Vec::new();
-        let mut prefix = None;
+        let mut continuation = self.open_list.take().and_then(|mut seq| {
+            seq.resume(opening, matches!(self.prior, RangeEnd::Unfinished))
+                .then_some(seq)
+        });
+        let carry = continuation.is_some()
+            || match self.prior {
+                RangeEnd::Independent => false,
+                RangeEnd::Question | RangeEnd::Unfinished => !section_start(opening),
+                // The label and address can interrupt a governing condition.
+                // Require evidence from the next range before releasing it.
+                RangeEnd::WrappedContact => !clause_marker(opening)
+                    .is_some_and(|(rest, _)| rest.starts_with(char::is_uppercase)),
+            };
+        let mut parts = Vec::new();
         for group in groups(source, super::MAX_CLAIM_CHARACTERS) {
             let text = &source[group.start..group.end];
             let values = form_values(text, false);
@@ -221,26 +230,35 @@ impl<'a> ListBoundaries<'a> {
                     ..group
                 }]
             };
-            for mut unit in units {
-                if !(carry && result.is_empty())
-                    && clause_heading(source, &unit, prefix, after_question)
-                {
-                    prefix.get_or_insert(unit.start);
-                    continue;
-                }
-                unit.start = prefix.take().unwrap_or(unit.start);
-                // A question governs the next answer, including a run of
-                // questions with one answer. Only this range owns the bytes.
-                let text = &source[unit.start..unit.end];
-                if after_question && after_marker(text).is_none() {
-                    if let Some(prompt) = result.pop() {
-                        unit.start = prompt.start;
-                    }
-                }
-                after_question = question(text);
-                unit.complete &= !after_question;
-                result.push(unit);
+            parts.extend(units);
+        }
+        let mut result: Vec<Unit> = Vec::new();
+        let mut prefix = None;
+        let mut last_run = lists::Run::default();
+        let mut parts = parts.into_iter();
+        while let Some(mut unit) = parts.next() {
+            last_run = lists::bind(source, &mut unit, parts.as_slice(), continuation.take());
+            if last_run.consumed > 0 {
+                parts.nth(last_run.consumed - 1);
             }
+            if !(carry && result.is_empty())
+                && clause_heading(source, &unit, prefix, after_question)
+            {
+                prefix.get_or_insert(unit.start);
+                continue;
+            }
+            unit.start = prefix.take().unwrap_or(unit.start);
+            // A question governs the next answer, including a run of
+            // questions with one answer. Only this range owns the bytes.
+            let text = &source[unit.start..unit.end];
+            if after_question && after_marker(text).is_none() {
+                if let Some(prompt) = result.pop() {
+                    unit.start = prompt.start;
+                }
+            }
+            after_question = question(text);
+            unit.complete &= !after_question;
+            result.push(unit);
         }
         if let Some(start) = prefix {
             after_question = false;
@@ -250,6 +268,8 @@ impl<'a> ListBoundaries<'a> {
                 complete: false,
             });
         }
+        // Only the last run can continue beyond this range.
+        self.open_list = last_run.carry;
         // Record physical completion before withholding the dependent unit.
         // A completed continuation must not poison the next range.
         if let Some(last) = result.last() {
@@ -262,6 +282,7 @@ impl<'a> ListBoundaries<'a> {
             self.prior = if after_question {
                 RangeEnd::Question
             } else if last.complete
+                || last_run.finished
                 || cover
                 || self.repeated.contains(&(block.block_id.as_str(), offset))
             {
@@ -354,7 +375,7 @@ fn numbered_title(label: &str) -> bool {
 // distinguishes an unadorned dotted ordinal from an explicit marker.
 #[cfg(test)]
 fn clause_marker(text: &str) -> Option<(&str, bool)> {
-    use super::coherent::whole_clauses::{article_ordinal, decimal_marker};
+    use super::coherent::whole_clauses::article_ordinal;
     let named = text.split_once(char::is_whitespace);
     if let Some((_, tail)) = named.filter(|(name, _)| name.eq_ignore_ascii_case("article")) {
         let tail = tail.trim_start();
@@ -367,22 +388,43 @@ fn clause_marker(text: &str) -> Option<(&str, bool)> {
         .filter(|(name, _)| name.eq_ignore_ascii_case("section"))
         .map(|(_, s)| s)
         .or_else(|| text.strip_prefix('§'));
+    let (rest, bare, _) = ordinal_marker(text, section)?;
+    Some((rest, bare))
+}
+
+#[cfg(test)]
+fn ordinal_marker<'a>(
+    text: &'a str,
+    section: Option<&'a str>,
+) -> Option<(&'a str, bool, Option<lists::Marker>)> {
+    use super::coherent::whole_clauses::{article_ordinal, decimal_marker};
     let text = section.unwrap_or(text).trim_start();
     let (raw, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let rest = rest.trim_start();
     let marker = raw
         .strip_prefix('(')
         .and_then(|s| s.strip_suffix(')'))
-        .or_else(|| raw.strip_suffix(['.', ')']));
+        .map(|s| ('(', s))
+        .or_else(|| raw.strip_suffix(')').map(|s| (')', s)))
+        .or_else(|| raw.strip_suffix('.').map(|s| ('.', s)));
     let bare = marker.is_none() && section.is_none();
     if bare && !raw.contains('.') {
         return None;
     }
-    let number = marker.unwrap_or(raw);
+    let number = marker.map_or(raw, |(_, n)| n);
     (decimal_marker(number).is_some()
         || matches!(number.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z'])
         || article_ordinal(&number.to_ascii_uppercase()).is_some())
-    .then_some((rest, bare))
+    .then(|| {
+        (
+            rest,
+            bare,
+            marker.map(|(delimiter, n)| lists::Marker::Ordinal {
+                delimiter,
+                number: n.to_owned(),
+            }),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -432,10 +474,13 @@ fn list_prose(source: &str, group: Unit, after_question: bool) -> Vec<Unit> {
     // row or the next clause distinguishes a negative from a reference.
     // Use the same decision before a marker and inside the resulting slice.
     let boundary = |start: usize, end: usize, limit: usize| {
+        let printed = source[start..end].trim_end();
+        if lists::item(printed.trim_start()).is_some_and(|(_, body)| body.is_empty()) {
+            return false;
+        }
         if analysis_sentence_boundary(source, start, end, limit, false) {
             return true;
         }
-        let printed = source[start..end].trim_end();
         let token = printed.split_whitespace().next_back().unwrap_or_default();
         if !token.eq_ignore_ascii_case("no.") {
             return false;
@@ -457,13 +502,22 @@ fn list_prose(source: &str, group: Unit, after_question: bool) -> Vec<Unit> {
     };
     let mut units = Vec::new();
     let mut start = group.start;
-    for (offset, _) in source[group.start..group.end].match_indices(['.', '?', '!']) {
+    for (offset, mark) in
+        source[group.start..group.end].match_indices(['.', '?', '!', ':', ';', '\n'])
+    {
         let end = group.start + offset + 1;
         let rest = &source[end..group.end];
-        if rest.starts_with(char::is_whitespace)
-            && after_marker(rest.trim_start()).is_some()
-            && boundary(start, end, group.end)
-        {
+        if end <= start || mark != "\n" && !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let next = rest.trim_start();
+        let split = if matches!(mark, ":" | ";" | "\n") {
+            lists::item(next).is_some()
+        } else {
+            (after_marker(next).is_some() || lists::item(next).is_some())
+                && boundary(start, end, group.end)
+        };
+        if split {
             units.extend(prose_with_boundary(
                 source,
                 Unit {
@@ -474,7 +528,7 @@ fn list_prose(source: &str, group: Unit, after_question: bool) -> Vec<Unit> {
                 &[],
                 boundary,
             ));
-            start = group.end - rest.trim_start().len();
+            start = group.end - next.len();
         }
     }
     units.extend(prose_with_boundary(
