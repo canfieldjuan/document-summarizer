@@ -4,8 +4,12 @@ use super::coherent::page_furniture::{Furniture, Policy};
 use super::*;
 use std::ops::Range;
 
+// Keep the old classifier statically bound to its original segmentation.
+pub(super) type CatalogV1 = Catalog<false>;
+pub(super) type CatalogV2 = Catalog<true>;
+
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct CatalogV1 {
+pub(super) struct Catalog<const PRINTED_ROWS: bool> {
     source: String,
     pub pages: Vec<Page>,
 }
@@ -34,7 +38,13 @@ pub(super) enum Content {
     Oversize,
 }
 
-impl CatalogV1 {
+impl CatalogV2 {
+    fn page_identity(&self, index: usize) -> Result<String, PipelineFailure> {
+        pages::fingerprint(&("general_list_catalog_v2", &self.source, &self.pages[index]))
+    }
+}
+
+impl<const PRINTED_ROWS: bool> Catalog<PRINTED_ROWS> {
     pub(super) fn build(
         doc: &NormalizedDocument,
         chunks: &ChunkedDocument,
@@ -72,10 +82,13 @@ impl CatalogV1 {
                 for (position, &(start, end)) in ranges.iter().enumerate() {
                     record_gap(&mut catalog.pages[index].spans, block, cursor..start);
                     let more_in_block = position + 1 < ranges.len();
-                    for (bytes, complete) in
-                        boundaries.units(block, start..end, page.page_number, more_in_block)
-                    {
-                        context.append(&mut catalog.pages, block, bytes, complete);
+                    for unit in boundaries.units::<PRINTED_ROWS>(
+                        block,
+                        start..end,
+                        page.page_number,
+                        more_in_block,
+                    ) {
+                        context.append(&mut catalog.pages, block, unit);
                     }
                     cursor = end;
                 }
@@ -113,6 +126,7 @@ impl CatalogV1 {
 #[derive(Default)]
 struct Context {
     previous: Option<(usize, usize)>,
+    previous_field: bool,
 }
 
 impl Context {
@@ -120,11 +134,17 @@ impl Context {
         &mut self,
         pages: &mut [Page],
         block: &NormalizedBlock,
-        bytes: Range<usize>,
-        complete: bool,
+        unit: quote_segments::ListUnit,
     ) {
+        let quote_segments::ListUnit {
+            bytes,
+            complete,
+            printed_field,
+        } = unit;
         let text = &block.text[bytes.clone()];
-        let detached = quote_segments::qualification(text);
+        let detached = quote_segments::qualification(text)
+            || self.previous_field && quote_segments::continues_field(text);
+        self.previous_field = printed_field;
         if detached {
             if let Some((page, index)) = self.previous {
                 pages[page].spans[index].content = Content::Incomplete;

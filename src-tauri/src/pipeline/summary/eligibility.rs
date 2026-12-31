@@ -376,11 +376,23 @@ pub(super) fn heading_admitted(text: &str) -> bool {
     heading_title(text, 2)
 }
 
+pub(super) const MAX_TITLE_WORDS: usize = 12;
+
 pub(super) fn heading_title(text: &str, minimum_words: usize) -> bool {
+    title_shape(text, minimum_words, false)
+}
+
+#[cfg(test)]
+pub(super) fn field_title(text: &str) -> bool {
+    // "Due" can name a date or amount only when a separate value is proven.
+    title_shape(text, 1, true)
+}
+
+fn title_shape(text: &str, minimum_words: usize, field: bool) -> bool {
     let text = text.trim();
     let words = text.split_whitespace().collect::<Vec<_>>();
     if text.chars().count() > 120
-        || !(minimum_words..=12).contains(&words.len())
+        || !(minimum_words..=MAX_TITLE_WORDS).contains(&words.len())
         || !text.chars().all(|c| c.is_alphabetic() || c.is_whitespace())
     {
         return false;
@@ -427,7 +439,7 @@ pub(super) fn heading_title(text: &str, minimum_words: usize) -> bool {
     ];
     words.iter().all(|word| {
         let lower = word.to_lowercase();
-        !prohibited.contains(&lower.as_str())
+        (!prohibited.contains(&lower.as_str()) || field && lower == "due")
             && (word.chars().next().is_some_and(char::is_uppercase)
                 || ["of", "in", "and", "the", "for", "to", "on", "a", "an"]
                     .contains(&lower.as_str()))

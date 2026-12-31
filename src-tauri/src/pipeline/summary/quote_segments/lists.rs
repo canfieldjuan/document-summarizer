@@ -248,10 +248,20 @@ impl Sequence {
         true
     }
 
-    pub(super) fn resume(&mut self, opening: &str, unfinished: bool) -> bool {
+    pub(super) fn resume(
+        &mut self,
+        opening: &str,
+        unfinished: bool,
+        starts_with_field: bool,
+    ) -> bool {
         match item(opening) {
             Some((marker, _)) => self.advance(marker),
-            None => unfinished && after_marker(opening).is_none(),
+            // A bare governing label ("Exclusions:") can look like a freestanding
+            // form label at a page edge. It still owns its first unmarked field.
+            None => {
+                (unfinished || starts_with_field && self.levels.is_empty())
+                    && after_marker(opening).is_none()
+            }
         }
     }
 }

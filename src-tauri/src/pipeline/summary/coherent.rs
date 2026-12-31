@@ -5774,7 +5774,7 @@ fn canonical_contract_words(value: Vec<String>) -> Vec<String> {
     value
 }
 
-fn canonical_contract_number(raw: &str) -> Option<String> {
+pub(super) fn canonical_contract_number(raw: &str) -> Option<String> {
     let value = raw.trim().trim_end_matches([',', '.']);
     if value.is_empty()
         || !value.chars().any(|character| character.is_ascii_digit())
@@ -5822,7 +5822,7 @@ fn canonical_contract_number(raw: &str) -> Option<String> {
     })
 }
 
-fn contract_duration_count_prefix(values: &[String]) -> Option<(String, usize)> {
+pub(super) fn contract_duration_count_prefix(values: &[String]) -> Option<(String, usize)> {
     if let Some(count) = values
         .first()
         .and_then(|value| canonical_contract_number(value))
