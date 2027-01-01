@@ -1,15 +1,17 @@
 //! Inactive General list catalog and selection. No delivery or saved-format changes.
 mod classification;
+mod unreadable;
 use super::coherent::page_furniture::{Furniture, Policy};
 use super::*;
 use std::ops::Range;
+use unreadable::{Availability, TechnicalLosses};
 
 // Keep the old classifier statically bound to its original segmentation.
 pub(super) type CatalogV1 = Catalog<false>;
 pub(super) type CatalogV2 = Catalog<true>;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Catalog<const PRINTED_ROWS: bool> {
+pub(super) struct Catalog<const V2: bool> {
     source: String,
     pub pages: Vec<Page>,
 }
@@ -17,6 +19,9 @@ pub(super) struct Catalog<const PRINTED_ROWS: bool> {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Page {
     pub number: u32,
+    // Only V2 records a missing-text reason. Preserve historical page bytes.
+    #[serde(rename = "reason", skip_serializing_if = "Availability::is_readable")]
+    availability: Availability,
     pub eligibility_loss: Option<eligibility::Omission>,
     pub furniture_only: bool,
     pub heading_eligible: bool,
@@ -44,59 +49,81 @@ impl CatalogV2 {
     }
 }
 
-impl<const PRINTED_ROWS: bool> Catalog<PRINTED_ROWS> {
+impl<const V2: bool> Catalog<V2> {
     pub(super) fn build(
         doc: &NormalizedDocument,
         chunks: &ChunkedDocument,
     ) -> Result<Self, PipelineFailure> {
-        validate_chunked_document(chunks)?;
-        validate_normalized_chunk_boundary(doc, chunks)?;
+        if V2 {
+            crate::pipeline::structure::validate_normalized_input(doc)?;
+        }
+        // Reconcile every source page before filtering. Even a document with
+        // no chunks needs its validated page numbers on the failure path.
+        let mut pages = Vec::with_capacity(doc.pages.len());
+        for page in &doc.pages {
+            pages.push(Page {
+                number: page.page_number,
+                availability: if V2 && page.content.is_empty() {
+                    Availability::NoReadableText
+                } else {
+                    Availability::Readable
+                },
+                eligibility_loss: None,
+                heading_eligible: false,
+                furniture_only: false,
+                spans: Vec::new(),
+            });
+        }
+        validate_chunked_document(chunks)
+            .and_then(|()| validate_normalized_chunk_boundary(doc, chunks))
+            .map_err(|mut failure| {
+                if let Some(line) = TechnicalLosses::from_pages(&pages).line() {
+                    failure.message.push('\n');
+                    failure.message.push_str(&line);
+                }
+                failure
+            })?;
         let furniture = Furniture::for_policy(doc, Policy::ListV1);
         let mut catalog = Self {
             source: pages::fingerprint(doc)?,
-            pages: Vec::with_capacity(doc.pages.len()),
+            pages,
         };
         let mut context = Context::default();
         let mut boundaries = quote_segments::ListBoundaries::new(doc);
         for (index, page) in doc.pages.iter().enumerate() {
+            // Context uses the last page of the visited prefix, never a
+            // later page that was reserved above.
+            let prefix = &mut catalog.pages[..=index];
+            let entry = &mut prefix[index];
+            if !entry.availability.is_readable() {
+                continue;
+            }
             let text = page
                 .content
                 .iter()
                 .map(|b| b.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let eligibility_loss = eligibility::classify(&text);
-            catalog.pages.push(Page {
-                number: page.page_number,
-                eligibility_loss,
-                heading_eligible: eligibility::heading_admitted(&text),
-                furniture_only: furniture.excluded_pages.contains(&page.page_number),
-                spans: Vec::new(),
-            });
-            if eligibility_loss.is_some() {
+            entry.eligibility_loss = eligibility::classify(&text);
+            entry.heading_eligible = eligibility::heading_admitted(&text);
+            entry.furniture_only = furniture.excluded_pages.contains(&page.page_number);
+            if entry.eligibility_loss.is_some() {
                 continue;
             }
             for block in &page.content {
                 let mut cursor = 0;
                 let ranges = furniture.retained_ranges(&block.block_id);
                 for (position, &(start, end)) in ranges.iter().enumerate() {
-                    record_gap(&mut catalog.pages[index].spans, block, cursor..start);
+                    record_gap(&mut prefix[index].spans, block, cursor..start);
                     let more_in_block = position + 1 < ranges.len();
-                    for unit in boundaries.units::<PRINTED_ROWS>(
-                        block,
-                        start..end,
-                        page.page_number,
-                        more_in_block,
-                    ) {
-                        context.append(&mut catalog.pages, block, unit);
+                    for unit in
+                        boundaries.units::<V2>(block, start..end, page.page_number, more_in_block)
+                    {
+                        context.append(prefix, block, unit);
                     }
                     cursor = end;
                 }
-                record_gap(
-                    &mut catalog.pages[index].spans,
-                    block,
-                    cursor..block.text.len(),
-                );
+                record_gap(&mut prefix[index].spans, block, cursor..block.text.len());
             }
         }
         Ok(catalog)
