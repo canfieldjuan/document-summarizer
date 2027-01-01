@@ -41,7 +41,7 @@ fn independent_neighbors_keep_original_ranges() {
             FEE,
             "Owner: Sam",
             "Service Interval Monthly",
-            "Delivery begins on Monday.",
+            "Delivery will begin on Monday.",
         ];
         let text = rows.join(join);
         let result = catalog(&[&text]);
@@ -555,6 +555,7 @@ fn require_structural_evidence_at_a_field_boundary() {
         "* Estimate only.",
         "on delivery.",
         "Additional Handling required",
+        "Additional Handling applies",
     ] {
         assert!(quote_segments::continues_field(next), "{next}");
     }
@@ -566,7 +567,7 @@ fn require_structural_evidence_at_a_field_boundary() {
         "§ 2",
         "ARTICLE II",
         "Owner: James",
-        "Service begins Monday.",
+        "Service will begin Monday.",
         "Signature ___",
         VENDOR,
         "Delivery Terms",
@@ -588,5 +589,129 @@ fn title_restart_preserves_governing_labels() {
                 "{text}"
             );
         }
+    }
+}
+
+#[test]
+fn conditional_titles_do_not_release_fields() {
+    for opening in [
+        "After Delivery",
+        "Before Shipment",
+        "Upon Receipt",
+        "When Approved",
+        "AFTER DELIVERY",
+        "Where Applicable",
+        "Notwithstanding Prior Notice",
+        "Until Completion",
+        "On Acceptance",
+    ] {
+        for sep in ["\n\n", "\r\n\r\n", "\n \n"] {
+            let text = format!("{opening}{sep}{NET}");
+            let old = build(&[&text]);
+            let new = catalog(&[&text]);
+            assert_eq!(new.pages, old.pages, "{text:?}");
+            assert!(quotes(&new.pages[0]).is_empty(), "{text:?}");
+        }
+        let pages = catalog(&[opening, NET]);
+        assert!(quotes(&pages.pages[1]).is_empty(), "{opening}");
+        assert!(quote_segments::continues_field(opening), "{opening}");
+    }
+    let text = format!("Delivery Schedule\n\n{NET}\n{VENDOR}");
+    assert_eq!(quotes(&catalog(&[&text]).pages[0]), [NET, VENDOR]);
+}
+
+#[test]
+fn price_notes_do_not_define_a_boundary() {
+    for note in [
+        "Excludes sales tax.",
+        "Includes delivery.",
+        "Exclusive of taxes.",
+        "Net of credits.",
+        "Minus any deposit.",
+        "Due at signing.",
+        "Payable in two installments.",
+        "Only for new customers.",
+        "During the first year.",
+        "Tax Extra",
+        "Taxes Excluded",
+        "Freight Additional",
+        "Costs Included",
+        "Deposit Only",
+        "Labor Estimated",
+        "Payment Required",
+    ] {
+        for sep in ["\n", "\n\n"] {
+            let text = format!("{PRICE}{sep}{note}");
+            let old = build(&[&text]);
+            let new = catalog(&[&text]);
+            assert_eq!(quotes(&new.pages[0]), quotes(&old.pages[0]), "{text:?}");
+            assert!(!quotes(&new.pages[0]).contains(&PRICE));
+        }
+        let pages = catalog(&[PRICE, note]);
+        assert!(quotes(&pages.pages[0]).is_empty(), "{note}");
+        assert!(quotes(&pages.pages[1]).is_empty(), "{note}");
+        let (doc, chunks) = block_pair(PRICE, note);
+        let result = CatalogV2::build(&doc, &chunks).unwrap();
+        assert!(quotes(&result.pages[0]).is_empty(), "{note}");
+    }
+}
+
+#[test]
+fn wrapped_sentences_keep_both_occurrences() {
+    for next in [
+        "The buyer shall pay each invoice within\nthirty days after receipt.",
+        "The buyer shall pay each invoice within thirty days after receipt.",
+        "The buyer\nmust pay on delivery.",
+        "The buyer may\ninspect the goods.",
+        "Charges are\npayable in full.",
+        "Service will start Monday.",
+        "A deposit is required.",
+    ] {
+        let pages = catalog(&[NET, next]);
+        assert_eq!(quotes(&pages.pages[0]), [NET], "{next:?} {:?}", pages.pages);
+        assert_eq!(quotes(&pages.pages[1]), [next]);
+        let (doc, chunks) = block_pair(NET, next);
+        let blocks = CatalogV2::build(&doc, &chunks).unwrap();
+        assert_eq!(quotes(&blocks.pages[0]), [NET, next]);
+        let text = format!("{NET}\n{next}");
+        assert_eq!(quotes(&catalog(&[&text]).pages[0]), [NET, next]);
+    }
+}
+
+#[test]
+fn sentence_evidence_stops_at_the_first_boundary() {
+    for tail in [
+        "Service begins Monday.",
+        "Delivery begins on Monday.",
+        "Must pay now.",
+        "The shall pay now.",
+        "A 25% is charged.",
+        "the buyer shall pay on receipt.",
+        "* Tax is extra.",
+        "The buyer shall.",
+        "Tax Extra",
+        "DUTIES EXCLUDED",
+        "Due at signing. The buyer must pay.",
+        "Excludes sales tax.\nThe buyer shall pay.",
+        "Closing costs\n\nThe buyer shall pay.",
+        "The buyer shall pay",
+        "For work that is already complete.",
+        "Only if the buyer will pay.",
+    ] {
+        assert!(quote_segments::continues_field(tail), "{tail:?}");
+    }
+    for tail in ["Delivery begins on Monday.", "Service begins Monday."] {
+        let text = format!("{NET}\n{tail}");
+        assert_eq!(quotes(&catalog(&[&text]).pages[0]), [text.as_str()]);
+        let separated = catalog(&[NET, tail]);
+        assert!(separated.pages.iter().all(|page| quotes(page).is_empty()));
+    }
+    for tail in [
+        "Governing Law Illinois",
+        "Delivery Terms",
+        "Tax: Included",
+        "The buyer must pay now. Freight extra.",
+    ] {
+        assert!(!quote_segments::continues_field(tail), "{tail:?}");
     }
 }

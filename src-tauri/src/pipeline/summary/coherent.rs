@@ -6234,7 +6234,7 @@ fn is_weak_modal(word: &str) -> bool {
     matches!(word, "may" | "might" | "can" | "could" | "should")
 }
 
-fn is_strong_modal(word: &str) -> bool {
+pub(super) fn is_strong_modal(word: &str) -> bool {
     matches!(word, "must" | "shall" | "will")
 }
 
@@ -6246,7 +6246,7 @@ fn is_modal_anchor(word: &str) -> bool {
     is_weak_modal(word) || is_strong_modal(word) || is_require_form(word)
 }
 
-fn is_context_word(word: &str) -> bool {
+pub(super) fn is_context_word(word: &str) -> bool {
     !matches!(
         word,
         "a" | "an"

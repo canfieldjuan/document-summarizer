@@ -7,9 +7,9 @@ use super::{
 };
 use chrono::NaiveDate;
 use std::collections::HashSet;
+use unicode_segmentation::UnicodeSegmentation;
 
-/// A field ends only at a demonstrated boundary. Use the same first
-/// nonempty line for lookahead and for the first unit after a retained gap.
+/// Use the same row and sentence boundaries within and across retained ranges.
 pub(in crate::pipeline::summary) fn continues_field(text: &str) -> bool {
     let Some(line) = text.trim_start().lines().next() else {
         return false;
@@ -27,41 +27,83 @@ pub(in crate::pipeline::summary) fn continues_field(text: &str) -> bool {
     {
         return false;
     }
-    if !row.starts_with(char::is_uppercase) || qualification(row) {
-        return true;
-    }
-    // A final period alone does not close a separate sentence when the
-    // line begins with a conjunction, price adjustment or other condition.
-    if matches!(
-        first_word(row).as_str(),
-        "if" | "when"
-            | "where"
-            | "and"
-            | "or"
-            | "but"
-            | "until"
-            | "including"
-            | "excluding"
-            | "on"
-            | "upon"
-            | "through"
-            | "without"
-            | "after"
-            | "before"
-            | "plus"
-            | "for"
-            | "not"
-            | "less"
-            | "as"
-            | "per"
-    ) {
+    if !row.starts_with(char::is_uppercase) || field_modifier(row) {
         return true;
     }
     !(label_value(row).is_some()
         || field(row)
         || independent_label(row)
         || super::blank_form_line(row)
-        || analysis_sentence_boundary(row, 0, row.len(), row.len(), false))
+        || independent_sentence(text))
+}
+
+// The first complete sentence may span several physical lines. Never
+// borrow a subject or verb from another sentence or paragraph.
+fn independent_sentence(text: &str) -> bool {
+    let text = text.trim_start();
+    for (start, part) in text.split_sentence_bound_indices() {
+        if part.trim().is_empty() {
+            return false;
+        }
+        let end = start + part.len();
+        if !analysis_sentence_boundary(text, 0, end, text.len(), false) {
+            continue;
+        }
+        let mut subject = false;
+        let mut words = text[..end].unicode_words().map(str::to_ascii_lowercase);
+        while let Some(word) = words.next() {
+            if coherent::is_strong_modal(&word) || matches!(word.as_str(), "may" | "is" | "are") {
+                return subject && words.next().is_some();
+            }
+            subject |= word.chars().any(char::is_alphabetic) && coherent::is_context_word(&word);
+        }
+        return false;
+    }
+    false
+}
+
+// Neither a terminal period after a field nor a blank line before
+// one makes a condition independent of the field it qualifies.
+fn field_modifier(row: &str) -> bool {
+    qualification(row)
+        || label_value(row).is_none()
+            && matches!(
+                row.split_whitespace()
+                    .next_back()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "extra"
+                    | "excluded"
+                    | "included"
+                    | "additional"
+                    | "only"
+                    | "estimated"
+                    | "required"
+            )
+        || matches!(
+            first_word(row).as_str(),
+            "if" | "when"
+                | "where"
+                | "and"
+                | "or"
+                | "but"
+                | "until"
+                | "including"
+                | "excluding"
+                | "on"
+                | "upon"
+                | "through"
+                | "without"
+                | "after"
+                | "before"
+                | "plus"
+                | "for"
+                | "not"
+                | "less"
+                | "as"
+                | "per"
+        )
 }
 
 fn first_word(text: &str) -> String {
@@ -342,6 +384,7 @@ pub(super) fn split(
                     || super::blank_form_line(row)
                     || (after_field && independent_label(row)
                         || complete_label(row) && super::section_start(&source[unit.start..]))
+                        && !field_modifier(row)
                         && !super::lists::governs(row)
                     || label_value(row).is_some_and(|v| !unfinished_condition(v.trim_end())));
             after_field = false;
