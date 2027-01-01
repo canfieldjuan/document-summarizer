@@ -660,6 +660,8 @@ fn price_notes_do_not_define_a_boundary() {
 fn wrapped_sentences_keep_both_occurrences() {
     for next in [
         "The deposit is due when the work is complete.",
+        "That work is excluded from this contract.",
+        "That notice must be delivered in writing.",
         "The buyer shall pay when the work is complete.",
         "The buyer shall pay each invoice within\nthirty days after receipt.",
         "The buyer shall pay each invoice within thirty days after receipt.",
@@ -737,6 +739,10 @@ fn side_clause_verbs_do_not_release_prices() {
         "Due after the site is cleared.",
         "Payable as work is completed.",
         "Payment that is late will incur a fee.",
+        "That is subject to change.",
+        "That is not listed.",
+        "Which is due on delivery.",
+        "Excludes that work is not listed.",
     ] {
         let text = format!("{price}\n{note}");
         assert_eq!(quotes(&catalog(&[&text]).pages[0]), [text.as_str()]);

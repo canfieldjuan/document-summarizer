@@ -50,7 +50,13 @@ fn independent_sentence(text: &str) -> bool {
             continue;
         }
         let mut subject = false;
-        let mut words = text[..end].unicode_words().map(str::to_ascii_lowercase);
+        let mut words = text[..end]
+            .unicode_words()
+            .map(str::to_ascii_lowercase)
+            .peekable();
+        // “That work is excluded” has a subject after the determiner.
+        // “That is subject to change” still qualifies the preceding field.
+        words.next_if(|word| word == "that");
         while let Some(word) = words.next() {
             // A verb inside a subordinate clause cannot establish a main
             // clause, as in “Due when the work is complete.”
