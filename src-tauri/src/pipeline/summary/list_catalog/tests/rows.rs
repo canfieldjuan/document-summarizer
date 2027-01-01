@@ -659,6 +659,8 @@ fn price_notes_do_not_define_a_boundary() {
 #[test]
 fn wrapped_sentences_keep_both_occurrences() {
     for next in [
+        "The deposit is due when the work is complete.",
+        "The buyer shall pay when the work is complete.",
         "The buyer shall pay each invoice within\nthirty days after receipt.",
         "The buyer shall pay each invoice within thirty days after receipt.",
         "The buyer\nmust pay on delivery.",
@@ -713,5 +715,35 @@ fn sentence_evidence_stops_at_the_first_boundary() {
         "The buyer must pay now. Freight extra.",
     ] {
         assert!(!quote_segments::continues_field(tail), "{tail:?}");
+    }
+}
+
+#[test]
+fn side_clause_verbs_do_not_release_prices() {
+    let price = "Total Price $1,680.00";
+    for note in [
+        "Due when the work is complete.",
+        "Payable once the permit is issued.",
+        "Valid while materials are available.",
+        "Refundable if the order is cancelled.",
+        "Excludes work that is not listed.",
+        "Excludes parts which are not specified.",
+        "Covers workers who must travel.",
+        "Nonrefundable unless the job is cancelled.",
+        "Valid until the estimate is revised.",
+        "Applicable where permits are required.",
+        "Reduced because materials are supplied.",
+        "Due before work may begin.",
+        "Due after the site is cleared.",
+        "Payable as work is completed.",
+        "Payment that is late will incur a fee.",
+    ] {
+        let text = format!("{price}\n{note}");
+        assert_eq!(quotes(&catalog(&[&text]).pages[0]), [text.as_str()]);
+        let (doc, chunks) = block_pair(price, note);
+        let blocks = CatalogV2::build(&doc, &chunks).unwrap();
+        assert!(quotes(&blocks.pages[0]).is_empty(), "{note}");
+        let pages = catalog(&[price, note]);
+        assert!(pages.pages.iter().all(|p| quotes(p).is_empty()), "{note}");
     }
 }

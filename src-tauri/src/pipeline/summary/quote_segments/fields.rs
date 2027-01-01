@@ -52,6 +52,27 @@ fn independent_sentence(text: &str) -> bool {
         let mut subject = false;
         let mut words = text[..end].unicode_words().map(str::to_ascii_lowercase);
         while let Some(word) = words.next() {
+            // A verb inside a subordinate clause cannot establish a main
+            // clause, as in “Due when the work is complete.”
+            if matches!(
+                word.as_str(),
+                "that"
+                    | "which"
+                    | "who"
+                    | "when"
+                    | "while"
+                    | "if"
+                    | "unless"
+                    | "until"
+                    | "where"
+                    | "once"
+                    | "because"
+                    | "before"
+                    | "after"
+                    | "as"
+            ) {
+                return false;
+            }
             if coherent::is_strong_modal(&word) || matches!(word.as_str(), "may" | "is" | "are") {
                 return subject && words.next().is_some();
             }
