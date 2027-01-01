@@ -1975,3 +1975,5 @@ fn open_lettered_item_can_start_a_roman_sublist() {
     assert_eq!(quotes(&split.pages[0]), [first]);
     assert!(quotes(&split.pages[1]).is_empty());
 }
+
+mod rows;

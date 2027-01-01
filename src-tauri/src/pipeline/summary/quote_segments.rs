@@ -6,7 +6,19 @@ use super::{
 use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(test)]
+mod fields;
+#[cfg(test)]
 mod lists;
+
+#[cfg(test)]
+pub(super) struct ListUnit {
+    pub bytes: std::ops::Range<usize>,
+    pub complete: bool,
+    pub printed_field: bool,
+}
+
+#[cfg(test)]
+pub(super) use fields::continues_field;
 
 // These are source ranges, never rewritten text. An unavailable range is retained
 // until packing so nothing on either side can silently absorb or hide its loss.
@@ -195,43 +207,45 @@ impl<'a> ListBoundaries<'a> {
         }
     }
 
-    pub(super) fn units(
+    pub(super) fn units<const PRINTED_ROWS: bool>(
         &mut self,
         block: &super::NormalizedBlock,
         range: std::ops::Range<usize>,
         page: u32,
         more_in_block: bool,
-    ) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> {
+    ) -> impl Iterator<Item = ListUnit> {
         let source = &block.text[range.clone()];
         let opening = source.trim_start();
         let mut after_question = matches!(self.prior, RangeEnd::Question);
+        let mut field_starts = std::collections::HashSet::new();
+        let mut parts = Vec::new();
+        for group in groups(source, super::MAX_CLAIM_CHARACTERS) {
+            if PRINTED_ROWS {
+                fields::split(source, group, after_question, &mut parts, &mut field_starts);
+            } else {
+                list_group(source, group, after_question, &mut parts);
+            }
+        }
+        let starts_with_field = field_starts.contains(&(source.len() - opening.len()));
         let mut continuation = self.open_list.take().and_then(|mut seq| {
-            seq.resume(opening, matches!(self.prior, RangeEnd::Unfinished))
-                .then_some(seq)
+            seq.resume(
+                opening,
+                matches!(self.prior, RangeEnd::Unfinished),
+                starts_with_field,
+            )
+            .then_some(seq)
         });
         let carry = continuation.is_some()
             || match self.prior {
                 RangeEnd::Independent => false,
-                RangeEnd::Question | RangeEnd::Unfinished => !section_start(opening),
+                RangeEnd::Question | RangeEnd::Unfinished => {
+                    starts_with_field || !section_start(opening)
+                }
                 // The label and address can interrupt a governing condition.
                 // Require evidence from the next range before releasing it.
                 RangeEnd::WrappedContact => !clause_marker(opening)
                     .is_some_and(|(rest, _)| rest.starts_with(char::is_uppercase)),
             };
-        let mut parts = Vec::new();
-        for group in groups(source, super::MAX_CLAIM_CHARACTERS) {
-            let text = &source[group.start..group.end];
-            let values = form_values(text, false);
-            let units = if values.is_empty() {
-                list_prose(source, group, after_question)
-            } else {
-                vec![Unit {
-                    complete: !values.iter().any(|v| unfinished_condition(v.trim_end())),
-                    ..group
-                }]
-            };
-            parts.extend(units);
-        }
         let mut result: Vec<Unit> = Vec::new();
         let mut prefix = None;
         let mut last_run = lists::Run::default();
@@ -242,6 +256,7 @@ impl<'a> ListBoundaries<'a> {
                 parts.nth(last_run.consumed - 1);
             }
             if !(carry && result.is_empty())
+                && !field_starts.contains(&unit.start)
                 && clause_heading(source, &unit, prefix, after_question)
             {
                 prefix.get_or_insert(unit.start);
@@ -294,9 +309,24 @@ impl<'a> ListBoundaries<'a> {
                 result[0].complete = false;
             }
         }
-        result
-            .into_iter()
-            .map(move |u| (range.start + u.start..range.start + u.end, u.complete))
+        result.into_iter().map(move |u| ListUnit {
+            bytes: range.start + u.start..range.start + u.end,
+            complete: u.complete,
+            printed_field: field_starts.contains(&u.start),
+        })
+    }
+}
+
+#[cfg(test)]
+fn list_group(source: &str, group: Unit, after_question: bool, parts: &mut Vec<Unit>) {
+    let values = form_values(&source[group.start..group.end], false);
+    if values.is_empty() {
+        parts.extend(list_prose(source, group, after_question));
+    } else {
+        parts.push(Unit {
+            complete: !values.iter().any(|v| unfinished_condition(v.trim_end())),
+            ..group
+        });
     }
 }
 
@@ -334,11 +364,10 @@ fn unfinished_end(source: &str, unit: &Unit, page: u32) -> RangeEnd {
         .and_then(|v| v.strip_suffix('-'))
         .unwrap_or(text)
         .trim();
-    let label = text.trim_end_matches('_').trim_end().trim_end_matches(':');
     let independent = bare.parse::<u32>().is_ok()
         || page_furniture::page_number(text, page)
         || eligibility::contact_row(text)
-        || text.ends_with("___") && (label.is_empty() || eligibility::heading_title(label, 1))
+        || blank_form_line(text)
         || lone_label(text)
         // A longer uppercase tail needs the same-edge evidence in ListBoundaries.
         || !text.contains(char::is_whitespace) && printed_label(text);
@@ -347,6 +376,12 @@ fn unfinished_end(source: &str, unit: &Unit, page: u32) -> RangeEnd {
     } else {
         RangeEnd::Unfinished
     }
+}
+
+#[cfg(test)]
+fn blank_form_line(text: &str) -> bool {
+    let label = text.trim_end_matches('_').trim_end().trim_end_matches(':');
+    text.ends_with("___") && (label.is_empty() || super::eligibility::heading_title(label, 1))
 }
 
 #[cfg(test)]
