@@ -8,33 +8,80 @@ use super::{
 use chrono::NaiveDate;
 use std::collections::HashSet;
 
-/// A line break alone cannot detach a continuation from its value.
+/// A field ends only at a demonstrated boundary. Use the same first
+/// nonempty line for lookahead and for the first unit after a retained gap.
 pub(in crate::pipeline::summary) fn continues_field(text: &str) -> bool {
-    let text = text.trim_start().lines().next().unwrap_or_default();
-    let text = text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '(' | '['));
-    text.starts_with(char::is_lowercase)
-        || qualification(text)
+    let Some(line) = text.trim_start().lines().next() else {
+        return false;
+    };
+    let row = line.trim_end();
+    // A dash or asterisk can be a footnote, unlike an explicit bullet.
+    if super::after_marker(row).is_some()
         || matches!(
-            text.split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str(),
-            "if" | "when"
-                | "where"
-                | "and"
-                | "or"
-                | "but"
-                | "until"
-                | "including"
-                | "excluding"
-                | "on"
-                | "upon"
-                | "through"
-                | "without"
-                | "after"
-                | "before"
+            super::lists::item(row),
+            Some((
+                super::lists::Marker::Ordinal { .. } | super::lists::Marker::Bullet('•'),
+                _
+            ))
         )
+    {
+        return false;
+    }
+    if !row.starts_with(char::is_uppercase) || qualification(row) {
+        return true;
+    }
+    // A final period alone does not close a separate sentence when the
+    // line begins with a conjunction, price adjustment or other condition.
+    if matches!(
+        first_word(row).as_str(),
+        "if" | "when"
+            | "where"
+            | "and"
+            | "or"
+            | "but"
+            | "until"
+            | "including"
+            | "excluding"
+            | "on"
+            | "upon"
+            | "through"
+            | "without"
+            | "after"
+            | "before"
+            | "plus"
+            | "for"
+            | "not"
+            | "less"
+            | "as"
+            | "per"
+    ) {
+        return true;
+    }
+    !(label_value(row).is_some()
+        || field(row)
+        || independent_label(row)
+        || super::blank_form_line(row)
+        || analysis_sentence_boundary(row, 0, row.len(), row.len(), false))
+}
+
+fn first_word(text: &str) -> String {
+    text.split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+// A title, a printed label/value column gap or a labelled amount can
+// separate two fields even when the value cannot be quoted on its own.
+fn independent_label(row: &str) -> bool {
+    complete_label(row)
+        || pairs(row).any(|(label, value)| {
+            let gap = &row[label.len()..row.len() - value.len()];
+            (gap.contains('\t') || gap.chars().count() > 1) && value.starts_with(char::is_uppercase)
+                || value
+                    .split_once(char::is_whitespace)
+                    .is_some_and(|(number, _)| amount(number))
+        })
 }
 
 // Reuse the contract number parser. It normally accepts trailing prose
@@ -165,19 +212,14 @@ fn party(label: &str, name: &str, alias: bool) -> bool {
     };
     let company = matches!(
         last.to_ascii_lowercase().as_str(),
-        "llc"
-            | "llp"
-            | "ltd"
-            | "inc"
-            | "corp"
-            | "corporation"
-            | "plc"
-            | "gmbh"
-            | "limited"
-            | "company"
-    );
+        "llc" | "llp" | "ltd" | "inc" | "corp" | "plc" | "gmbh"
+    ) || named
+        && matches!(
+            last.to_ascii_lowercase().as_str(),
+            "company" | "limited" | "corporation"
+        );
     // A role or legal suffix cannot close a dangling conjunction or condition.
-    name.starts_with(char::is_uppercase)
+    !joining_word(&first_word(name))
         && !open_ending(last)
         && !unfinished_condition(name)
         && (alias || (!before.is_empty() && (company || named && role_label)))
@@ -197,24 +239,25 @@ fn complete_label(label: &str) -> bool {
 }
 
 fn open_ending(last: &str) -> bool {
+    let lower = last.to_ascii_lowercase();
+    joining_word(&lower) || matches!(lower.as_str(), "the" | "a" | "an" | "each" | "every")
+}
+
+fn joining_word(lower: &str) -> bool {
     matches!(
-        last.to_ascii_lowercase().as_str(),
+        lower,
         "&" | "of"
             | "in"
             | "and"
-            | "the"
             | "for"
             | "to"
             | "on"
-            | "a"
-            | "an"
-            | "each"
-            | "every"
             | "or"
             | "at"
             | "by"
             | "with"
             | "if"
+            | "against"
     )
 }
 
@@ -244,14 +287,19 @@ fn field(row: &str) -> bool {
     let Some((row, alias)) = definition(row) else {
         return false;
     };
+    pairs(row).any(|(label, value)| {
+        amount(value) || date(value) || interval(value) || party(label, value, alias)
+    })
+}
+
+fn pairs(row: &str) -> impl Iterator<Item = (&str, &str)> {
     row.match_indices(char::is_whitespace)
         .filter(|(i, _)| !row[..*i].ends_with(char::is_whitespace))
         .take(eligibility::MAX_TITLE_WORDS)
-        .any(|(i, _)| {
+        .filter_map(|(i, _)| {
             let label = &row[..i];
             let value = row[i..].trim_start();
-            complete_label(label)
-                && (amount(value) || date(value) || interval(value) || party(label, value, alias))
+            complete_label(label).then_some((label, value))
         })
 }
 
@@ -270,6 +318,7 @@ pub(super) fn split(
     let mut can_start = !parts
         .last()
         .is_some_and(|prev| question(&source[prev.start..prev.end]));
+    let mut after_field = false;
     for line in source[start..group.end].split_inclusive('\n') {
         let end = offset + line.len();
         let unit = trimmed_unit(source, offset, end, true);
@@ -286,11 +335,16 @@ pub(super) fn split(
             start = end;
             starts.insert(unit.start);
             parts.push(unit);
+            after_field = true;
         } else {
             can_start = !question(row)
                 && (analysis_sentence_boundary(row, 0, row.len(), row.len(), false)
                     || super::blank_form_line(row)
+                    || (after_field && independent_label(row)
+                        || complete_label(row) && super::section_start(&source[unit.start..]))
+                        && !super::lists::governs(row)
                     || label_value(row).is_some_and(|v| !unfinished_condition(v.trim_end())));
+            after_field = false;
         }
     }
     let tail = trimmed_unit(source, start, group.end, true);

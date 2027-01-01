@@ -134,6 +134,10 @@ enum Introduction {
     Other,
 }
 
+pub(super) fn governs(text: &str) -> bool {
+    matches!(introduction(text), Introduction::Governing)
+}
+
 fn introduction(text: &str) -> Introduction {
     let text = text.trim_end_matches([':', '-', '–', '—']).trim_end();
     let lower = text.to_lowercase();

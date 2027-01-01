@@ -410,3 +410,183 @@ fn date_range_needs_both_ends_and_a_real_start() {
         assert!(quotes(&catalog(&[row]).pages[0]).is_empty(), "{row}");
     }
 }
+
+const PRICE: &str = "Contract Price $5,000";
+const VENDOR: &str = "Seller North River Ltd";
+
+#[test]
+fn price_modifiers_remain_attached() {
+    for tail in [
+        "Plus applicable taxes.",
+        "For the first month only.",
+        "Not including sales tax",
+        "Less the deposit paid",
+        "As adjusted under Section 4",
+        "Per unit",
+        "* Estimate only",
+        "+ tax",
+        ", plus tax",
+        "– estimate only",
+    ] {
+        for join in ["\n", "\n\n"] {
+            let text = format!("{PRICE}{join}{tail}");
+            let old = build(&[&text]);
+            let new = catalog(&[&text]);
+            assert_eq!(quotes(&new.pages[0]), quotes(&old.pages[0]), "{text}");
+            assert!(!quotes(&new.pages[0]).contains(&PRICE));
+        }
+        let pages = catalog(&[PRICE, tail]);
+        assert!(quotes(&pages.pages[0]).is_empty(), "{tail}");
+        let (doc, chunks) = block_pair(PRICE, tail);
+        let blocks = CatalogV2::build(&doc, &chunks).unwrap();
+        assert!(!quotes(&blocks.pages[0]).contains(&PRICE), "{tail}");
+    }
+}
+
+#[test]
+fn party_headings_need_name_evidence() {
+    for row in [
+        "DUTIES OF EMPLOYEE TO THE COMPANY",
+        "CUSTOMER OBLIGATIONS TO THE COMPANY",
+        "OBLIGATIONS OF CONTRACTOR TO ACME LLC",
+        "Notice To Customer By Acme Inc.",
+        "OWNER AND CONTRACTOR LIABILITY LIMITED",
+    ] {
+        assert!(quotes(&catalog(&[row]).pages[0]).is_empty(), "{row}");
+    }
+    let para = "DUTIES OF EMPLOYEE TO THE COMPANY\nThe employee must return the keys.";
+    assert_eq!(quotes(&catalog(&[para]).pages[0]), [para]);
+    for row in [
+        "Buyer Of Acme Inc",
+        "Buyer Against Cedar LLC",
+        "Buyer For Juniper Ltd",
+        "Seller River Company",
+        "Seller River Corporation",
+        "Seller River Limited",
+        "Seller & Sons",
+    ] {
+        assert!(quotes(&catalog(&[row]).pages[0]).is_empty(), "{row}");
+    }
+    for row in [
+        "Seller Name River Company",
+        "Name of the Distributor Pine Corporation",
+        "Seller North River Limited (\"Seller\")",
+        VENDOR,
+    ] {
+        assert_eq!(quotes(&catalog(&[row]).pages[0]), [row]);
+    }
+}
+
+#[test]
+fn detached_titles_release_the_following_rows() {
+    for (title, a, b) in [
+        ("SERVICE AGREEMENT", NET, VENDOR),
+        ("REPAIR ESTIMATE", "Customer Pine Hill LLC", "Total $1,000"),
+    ] {
+        let text = format!("{title}\n\n{a}\n{b}");
+        assert_eq!(quotes(&catalog(&[&text]).pages[0]), [a, b]);
+    }
+    for intro in [
+        "Terms: Subject to",
+        "Terms: Payment must",
+        "Terms: Subject to\nGoverning Law Illinois",
+    ] {
+        let text = format!("{PRICE}\n{intro}\n{NET}");
+        assert!(
+            !quotes(&catalog(&[&text]).pages[0]).contains(&NET),
+            "{intro}"
+        );
+    }
+    for intro in [
+        "AGREEMENT FOR",
+        "Terms and",
+        "Exclusions:",
+        "Subject to",
+        "Which terms apply?",
+    ] {
+        let text = format!("{intro}\n\n{NET}");
+        assert!(
+            !quotes(&catalog(&[&text]).pages[0]).contains(&NET),
+            "{intro}"
+        );
+    }
+}
+
+#[test]
+fn unquoted_neighbors_preserve_independent_fields() {
+    for mid in [
+        "Governing Law Illinois",
+        "Monthly Rent $2,500 per month",
+        "Work Description of the Project  Replace damaged flooring and sill",
+        "Job Description\tRepair loose shingles",
+    ] {
+        let text = format!("{NET}\n{mid}\n{VENDOR}");
+        assert_eq!(quotes(&catalog(&[&text]).pages[0]), [NET, VENDOR], "{mid}");
+        let pages = catalog(&[NET, mid]);
+        assert_eq!(quotes(&pages.pages[0]), [NET], "{mid}");
+        assert!(quotes(&pages.pages[1]).is_empty());
+    }
+}
+
+#[test]
+fn qualified_field_after_blank_lines_keeps_its_exact_range() {
+    for sep in ["\n\n", "\n\n\n", "\n \t\n  ", "\r\n\r\n", "\n\u{2003}\n"] {
+        let text = format!("{NET}{sep}unless the invoice is disputed.");
+        let new = catalog(&[&text]);
+        assert_eq!(quotes(&new.pages[0]), [text.as_str()]);
+        assert_eq!(new.pages[0].spans[0].bytes, 0..text.len());
+        assert_eq!(new.pages, build(&[&text]).pages);
+        let more = format!("{text}{sep}{VENDOR}");
+        assert_eq!(quotes(&catalog(&[&more]).pages[0]), [text.as_str(), VENDOR]);
+    }
+}
+
+#[test]
+fn require_structural_evidence_at_a_field_boundary() {
+    for next in [
+        "Handling fees extra",
+        "Taxes  excluded",
+        "Charges apply later",
+        "Freight  plus handling",
+        "Base charge only",
+        "Subject to audit.",
+        "For the first month only.",
+        "Plus applicable taxes.",
+        "* Estimate only.",
+        "on delivery.",
+        "Additional Handling required",
+    ] {
+        assert!(quote_segments::continues_field(next), "{next}");
+    }
+    for next in [
+        "",
+        "  \n",
+        "1. Deliver Monday.",
+        "• Shipping",
+        "§ 2",
+        "ARTICLE II",
+        "Owner: James",
+        "Service begins Monday.",
+        "Signature ___",
+        VENDOR,
+        "Delivery Terms",
+        "Fee $100",
+    ] {
+        assert!(!quote_segments::continues_field(next), "{next}");
+    }
+}
+
+#[test]
+fn title_restart_preserves_governing_labels() {
+    for title in ["Exclusions", "LIMITATIONS", "Conditional Terms"] {
+        for text in [
+            format!("{title}\n\n{NET}"),
+            format!("{PRICE}\n{title}\n{NET}"),
+        ] {
+            assert!(
+                !quotes(&catalog(&[&text]).pages[0]).contains(&NET),
+                "{text}"
+            );
+        }
+    }
+}
