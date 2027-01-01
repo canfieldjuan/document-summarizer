@@ -370,7 +370,9 @@ fn node_kind_tag(kind: &StructureNodeKind) -> &'static [u8] {
     }
 }
 
-fn validate_normalized_input(normalized: &NormalizedDocument) -> Result<(), PipelineFailure> {
+pub(super) fn validate_normalized_input(
+    normalized: &NormalizedDocument,
+) -> Result<(), PipelineFailure> {
     if normalized.document_id.trim().is_empty()
         || normalized.normalization_version.trim().is_empty()
     {
