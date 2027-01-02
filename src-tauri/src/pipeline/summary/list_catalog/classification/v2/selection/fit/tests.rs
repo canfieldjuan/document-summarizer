@@ -5,7 +5,7 @@ use super::*;
 use crate::pipeline::summary::list_catalog::tests::unreadable::from_pages;
 
 const TOTAL: &str = "q_total_rate";
-fn sized(n: usize) -> String {
+pub(super) fn sized(n: usize) -> String {
     let stem = "Payment covers ";
     format!("{stem}{}.", "a".repeat(n - 10 - stem.len()))
 }

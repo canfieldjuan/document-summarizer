@@ -5794,7 +5794,7 @@ mod tests {
         KeyPoints,
     }
 
-    struct FakeRuntime {
+    pub(super) struct FakeRuntime {
         calls: AtomicUsize,
         failure: Option<FailurePoint>,
     }
@@ -6369,7 +6369,7 @@ mod tests {
     }
 
     impl FakeRuntime {
-        fn healthy() -> Self {
+        pub(super) fn healthy() -> Self {
             Self {
                 calls: AtomicUsize::new(0),
                 failure: None,
@@ -6450,7 +6450,7 @@ mod tests {
         }
     }
 
-    fn chunked_run(database: &TestDatabase) -> (Connection, String) {
+    pub(super) fn chunked_run(database: &TestDatabase) -> (Connection, String) {
         chunked_run_with_profile(database, SummaryProfile::General)
     }
 

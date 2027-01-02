@@ -67,14 +67,14 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 enum Limit {
     Items,
     Bytes,
     Length,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize)]
 struct Measure {
     source: usize,
     characters: usize,
@@ -102,20 +102,20 @@ impl Measure {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 enum Pass {
     Priority,
     Shortest,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 enum FailureReason {
     EmptySource,
     Coverage,
     Size(Limit),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 struct Attempt<'a> {
     pass: Pass,
     start: Vec<&'a str>,
@@ -396,4 +396,5 @@ impl<'a> Fit<'a> {
     }
 }
 
+mod delivery;
 mod tests;

@@ -12,7 +12,7 @@ impl Decision {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Passage {
     id: String,
     page: u32,
@@ -48,6 +48,8 @@ struct QuestionPlan {
     basis: fit::Basis,
 }
 
+const SELECTION_VERSION: &str = "general_list_selection_v1";
+
 impl QuestionPlan {
     // Replay checks the original receipt, complete catalog, policy and page
     // membership. Only the catalog can supply text, ranges and reading order.
@@ -82,7 +84,7 @@ impl QuestionPlan {
 
     fn reservations(&self) -> Reservations {
         Reservations {
-            version: "general_list_selection_v1",
+            version: SELECTION_VERSION,
             classification: self.classification.clone(),
             items: self.required_items().cloned().collect(),
         }

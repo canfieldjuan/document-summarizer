@@ -12,7 +12,19 @@ use crate::pipeline::{
 pub(in crate::pipeline::summary::list_catalog) fn from_pages(
     texts: &[&str],
 ) -> (NormalizedDocument, ChunkedDocument) {
-    let parsed = ParsedDocument {
+    let parsed = parsed_pages(texts);
+    let doc = CanonicalNormalizer::new().normalize(&parsed).unwrap();
+    let structure = DeterministicStructureInterpreter::new()
+        .interpret(&doc)
+        .unwrap();
+    let chunks = DeterministicDocumentChunker::new()
+        .chunk(&doc, &structure)
+        .unwrap();
+    (doc, chunks)
+}
+
+pub(in crate::pipeline::summary::list_catalog) fn parsed_pages(texts: &[&str]) -> ParsedDocument {
+    ParsedDocument {
         document_id: "public-estimate".into(),
         parser_id: "fixture".into(),
         parser_version: "1".into(),
@@ -36,15 +48,7 @@ pub(in crate::pipeline::summary::list_catalog) fn from_pages(
             })
             .collect(),
         warnings: vec![],
-    };
-    let doc = CanonicalNormalizer::new().normalize(&parsed).unwrap();
-    let structure = DeterministicStructureInterpreter::new()
-        .interpret(&doc)
-        .unwrap();
-    let chunks = DeterministicDocumentChunker::new()
-        .chunk(&doc, &structure)
-        .unwrap();
-    (doc, chunks)
+    }
 }
 
 #[test]
