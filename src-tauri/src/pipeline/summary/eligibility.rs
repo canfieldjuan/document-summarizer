@@ -391,10 +391,7 @@ pub(super) fn field_title(text: &str) -> bool {
 fn title_shape(text: &str, minimum_words: usize, field: bool) -> bool {
     let text = text.trim();
     let words = text.split_whitespace().collect::<Vec<_>>();
-    if text.chars().count() > 120
-        || !(minimum_words..=MAX_TITLE_WORDS).contains(&words.len())
-        || !text.chars().all(|c| c.is_alphabetic() || c.is_whitespace())
-    {
+    if text.chars().count() > 120 || !(minimum_words..=MAX_TITLE_WORDS).contains(&words.len()) {
         return false;
     }
     let prohibited = [
@@ -439,7 +436,16 @@ fn title_shape(text: &str, minimum_words: usize, field: bool) -> bool {
     ];
     words.iter().all(|word| {
         let lower = word.to_lowercase();
-        (!prohibited.contains(&lower.as_str()) || field && lower == "due")
+        // Only field labels admit internal punctuation. Require a letter
+        // on both sides of each join, including the ends of compounds.
+        let alphabetic = |s: &str| !s.is_empty() && s.chars().all(char::is_alphabetic);
+        let valid = if field {
+            word.split(['-', '\'', '’']).all(alphabetic)
+        } else {
+            alphabetic(word)
+        };
+        valid
+            && (!prohibited.contains(&lower.as_str()) || field && lower == "due")
             && (word.chars().next().is_some_and(char::is_uppercase)
                 || ["of", "in", "and", "the", "for", "to", "on", "a", "an"]
                     .contains(&lower.as_str()))

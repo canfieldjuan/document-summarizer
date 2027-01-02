@@ -98,6 +98,8 @@ impl<const V2: bool> Catalog<V2> {
             let prefix = &mut catalog.pages[..=index];
             let entry = &mut prefix[index];
             if !entry.availability.is_readable() {
+                boundaries.missing_page();
+                context = Context::default();
                 continue;
             }
             // Count original ranges once, before eligibility or segmentation.
@@ -176,10 +178,11 @@ impl Context {
             bytes,
             complete,
             printed_field,
+            document_end,
         } = unit;
         let text = &block.text[bytes.clone()];
         let detached = quote_segments::qualification(text)
-            || self.previous_field && quote_segments::continues_field(text);
+            || self.previous_field && quote_segments::continues_field(text, document_end);
         self.previous_field = printed_field;
         if detached {
             if let Some((page, index)) = self.previous {

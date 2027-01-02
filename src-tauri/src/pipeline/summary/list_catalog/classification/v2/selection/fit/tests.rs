@@ -531,3 +531,26 @@ fn byte_stop_preserves_an_earlier_length_miss() {
         BTreeMap::from([(id(1), Limit::Length), (id(2), Limit::Bytes)])
     );
 }
+
+#[test]
+fn recovered_values_reach_offline_fit_without_rewriting() {
+    let rows = [
+        "Not-To-Exceed Price $500",
+        "Term one (1) year",
+        "Start Date January 1st, 2027",
+        "Retainage 5%",
+    ];
+    let page = rows.join("\n");
+    let p = split(&fixture(&[&page]), vec![TOTAL, "term", "term", "term"]);
+    let fit = p.fit(0);
+    assert!(fit.reference_fit);
+    let list = fit.list.unwrap();
+    assert_eq!(list.selected.len(), rows.len());
+    for (item, row) in list.selected.iter().zip(rows) {
+        assert_eq!(&page[item.bytes.clone()], row);
+        assert_eq!(item.quote, row);
+        assert!(list.text.contains(&format!("“{row}” (p. 1)")));
+    }
+    assert_eq!(list.measure.characters, list.text.chars().count());
+    assert_eq!(list.measure.bytes, list.text.len());
+}
