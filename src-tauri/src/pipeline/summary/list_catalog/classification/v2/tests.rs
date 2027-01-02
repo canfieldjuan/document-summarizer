@@ -212,7 +212,7 @@ fn run(
     .classify_v2(&catalog, doc, chunks)
 }
 
-fn classify(
+pub(super) fn classify(
     input: &(NormalizedDocument, ChunkedDocument),
     admission: Option<&'static str>,
     replies: Vec<&'static str>,
@@ -293,18 +293,7 @@ fn furniture_keeps_passages_linked_inside_and_across_requests() {
     let catalog = binding(&source, 0).unwrap();
     let (candidates, excluded) = page_inputs(page, &catalog);
     assert_eq!(excluded[0].reason, Loss::Furniture);
-    let scope = Scope {
-        page,
-        catalog: &catalog,
-        targets: candidates
-            .into_iter()
-            .map(|(c, index)| Target {
-                index,
-                id: c.id,
-                quote: c.quote,
-            })
-            .collect(),
-    };
+    let scope = Scope::new(&catalog, page, candidates);
     let together = payload(&scope.request(0..2, 9, 37));
     assert_eq!(together["candidates"].as_array().unwrap().len(), 2);
     assert!(together["candidates"][1].get("breakBefore").is_none());
