@@ -270,7 +270,7 @@ impl SharedRequestEncoder {
         check_preflight_capacity(prompt.len(), request.max_output_tokens, context)
     }
 
-    /// Write the projected decoder schema directly so C9 retains its declared property order.
+    /// Write the projected decoder schema directly to retain its declared property order.
     pub fn completion_bytes(
         &self,
         request: &ModelRequest,

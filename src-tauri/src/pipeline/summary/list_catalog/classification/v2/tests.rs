@@ -19,6 +19,51 @@ fn wire(ids: &[&str], layout: Layout) -> ModelRequest {
 }
 
 #[test]
+fn decoder_writes_v2_passages_in_reading_order_only() {
+    use crate::pipeline::native_request::{FramingPolicy, PromptFraming};
+    let frame = PromptFraming::load(FramingPolicy::Legacy, |_, _| Ok(vec![1])).unwrap();
+    let body = |req: &ModelRequest| {
+        let schema = response_format(&req.output_format).unwrap();
+        serde_json::to_string(&frame.completion_request(req, &[1], schema)).unwrap()
+    };
+    let names = (1..=12)
+        .map(|i| format!("p1q{i}-0123456789ab"))
+        .collect::<Vec<_>>();
+    let ids = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let req = wire(&ids, LAYOUT);
+    let fields = ids
+        .iter()
+        .map(|id| format!(r##""{id}":{{"$ref":"#/$defs/verdict"}}"##))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(body(&req).contains(&format!(r#""properties":{{{fields}}}"#)));
+
+    // Decoder order guides generation only. Lexically sorted replies still admit.
+    let sorted = ids
+        .iter()
+        .map(|&id| (id, ["term"]))
+        .collect::<BTreeMap<_, _>>();
+    assert_ne!(sorted.keys().copied().collect::<Vec<_>>(), ids);
+    assert_eq!(
+        admit(&req, &json!(sorted).to_string()).unwrap().len(),
+        ids.len()
+    );
+
+    let candidates = ids
+        .iter()
+        .map(|id| Candidate {
+            id: id.to_string(),
+            quote: "Terms apply.",
+        })
+        .collect::<Vec<_>>();
+    let legacy = super::super::request("test", &candidates, 7, 37);
+    let ModelOutputFormat::JsonSchema { schema, .. } = &legacy.output_format else {
+        unreachable!()
+    };
+    assert!(body(&legacy).contains(&format!(r#""json_schema":{schema}"#)));
+}
+
+#[test]
 fn whole_verdict_domain_and_raw_object() {
     let req = wire(&["a", "b"], LAYOUT);
     assert_eq!(SCHEMA, "general_list_classification_v2");
@@ -182,6 +227,112 @@ fn classify(
     let sent = script.sent.into_inner().unwrap();
     assert_eq!(sent.len() as u32, next - 9);
     (result, sent)
+}
+
+#[test]
+fn replay_binds_source_and_wire_policy_before_membership() {
+    // The empty page has no occurrence IDs that could independently reject a
+    // foreign catalog. Only the binding can distinguish these two sources.
+    let input = from_pages(&["", "The buyer pays."]);
+    let (doc, chunks) = &input;
+    let other = from_pages(&["", "The seller ships."]);
+    let source = CatalogV2::build(doc, chunks).unwrap();
+    let foreign = CatalogV2::build(&other.0, &other.1).unwrap();
+    assert_eq!(source.pages[0], foreign.pages[0]);
+    let (mut saved, _) = classify(&input, None, vec![]);
+    let (other_saved, _) = classify(&other, None, vec![]);
+    let policy = json!([
+        source.page_identity(0).unwrap(),
+        SCHEMA,
+        LAYOUT,
+        *PROMPT,
+        REPAIR,
+        *FIELD
+    ]);
+    let expected = pages::fingerprint(&policy).unwrap();
+    assert_eq!(saved.records[0].catalog, expected);
+    let replay = |saved: &Classification| {
+        assert!(agrees_with_page(&saved.records[0], &source.pages[0]));
+        let raw = serde_json::to_string(saved).unwrap();
+        Classification::replay(
+            &raw,
+            &pages::fingerprint(&raw).unwrap(),
+            &source,
+            doc,
+            chunks,
+        )
+    };
+    assert_eq!(replay(&saved).as_ref(), Some(&saved));
+    saved.records[0] = other_saved.records.into_iter().next().unwrap();
+    assert_ne!(saved.records[0].catalog, expected);
+    assert!(replay(&saved).is_none());
+
+    for (index, replacement) in [
+        (1, json!(super::super::SCHEMA)),
+        (2, json!(Layout::Inline)),
+        (3, json!(super::super::PROMPT)),
+        (4, json!(super::super::REPAIR)),
+        (5, json!({"enum":[["term"]]})),
+    ] {
+        let mut changed = policy.clone();
+        changed[index] = replacement;
+        saved.records[0].catalog = pages::fingerprint(&changed).unwrap();
+        assert_ne!(saved.records[0].catalog, expected);
+        assert!(replay(&saved).is_none(), "policy field {index}");
+    }
+}
+
+#[test]
+fn furniture_keeps_passages_linked_inside_and_across_requests() {
+    // Exercise the classifier's typed input directly. The catalog owns proof
+    // of furniture and the classifier must never infer it from the text.
+    let (doc, chunks) = fixture(&["The buyer pays. Middle row. The seller ships."]);
+    let mut source = CatalogV2::build(&doc, &chunks).unwrap();
+    source.pages[0].spans[1].content = Content::Furniture;
+    let page = &source.pages[0];
+    let catalog = binding(&source, 0).unwrap();
+    let (candidates, excluded) = page_inputs(page, &catalog);
+    assert_eq!(excluded[0].reason, Loss::Furniture);
+    let scope = Scope {
+        page,
+        catalog: &catalog,
+        targets: candidates
+            .into_iter()
+            .map(|(c, index)| Target {
+                index,
+                id: c.id,
+                quote: c.quote,
+            })
+            .collect(),
+    };
+    let together = payload(&scope.request(0..2, 9, 37));
+    assert_eq!(together["candidates"].as_array().unwrap().len(), 2);
+    assert!(together["candidates"][1].get("breakBefore").is_none());
+    assert_eq!(
+        payload(&scope.request(0..1, 9, 37))["after"],
+        "The seller ships."
+    );
+    assert_eq!(
+        payload(&scope.request(1..2, 10, 37))["before"],
+        "The buyer pays."
+    );
+}
+
+#[test]
+fn first_planned_and_sent_request_preserves_run_settings() {
+    let input = fixture(&["The buyer pays."]);
+    let script = Script::default();
+    let mut next = 9;
+    let saved = run(&script, &input, &mut next).unwrap();
+    let planned = script.sized.into_inner().unwrap();
+    let sent = script.sent.into_inner().unwrap();
+    assert_eq!(planned[0], sent[0]);
+    let first = &sent[0];
+    assert_eq!(first.ordinal, 9);
+    assert_eq!(first.seed, 37);
+    assert_eq!(first.max_output_tokens, ANALYSIS_OUTPUT_TOKENS);
+    assert_eq!(payload(first)["catalog"], saved.records[0].catalog);
+    assert!(first.system_prompt.contains("Never cross a break."));
 }
 
 #[test]
@@ -429,6 +580,7 @@ fn stored_exclusions_and_attempts_belong_to_the_page() {
         (0, 0, Outcome::Empty(EmptyReason::NoCompleteUnit)),
         (0, 0, Outcome::TechnicalOmission(Failure::NoUnitFits)),
         (0, 1, Outcome::TechnicalOmission(Failure::InvalidAfterRetry)),
+        (0, 3, Outcome::TechnicalOmission(Failure::InvalidAfterRetry)),
         (
             0,
             2,

@@ -1,8 +1,8 @@
 //! Inactive General list wire contract. Only a whole bound verdict is admissible.
 use super::*;
+pub(super) use crate::pipeline::contracts::GENERAL_LIST_CLASSIFICATION_V2_SCHEMA_NAME as SCHEMA;
 use std::sync::LazyLock;
 
-pub(super) const SCHEMA: &str = "general_list_classification_v2";
 pub(super) const REPAIR: &str =
     " Return every listed ID exactly once with one allowed array per ID. No other text.";
 

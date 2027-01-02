@@ -867,8 +867,18 @@ pub trait DocumentChunker {
 }
 
 pub(crate) const CLAIM_COMPARISON_SCHEMA_NAME: &str = "document_claim_comparisons_v5";
+pub(crate) const GENERAL_LIST_CLASSIFICATION_V2_SCHEMA_NAME: &str =
+    "general_list_classification_v2";
 pub(crate) const MAX_CLAIM_COMPARISON_SCHEMA_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_RESPONSE_SCHEMA_BYTES: usize = 64 * 1024;
+
+/// These schemas declare the sequence of comparisons or adjacent passages in `required`.
+pub(crate) fn uses_required_property_order(name: &str) -> bool {
+    matches!(
+        name,
+        CLAIM_COMPARISON_SCHEMA_NAME | GENERAL_LIST_CLASSIFICATION_V2_SCHEMA_NAME
+    )
+}
 
 pub(crate) fn response_schema_byte_limit(name: &str) -> usize {
     if name == CLAIM_COMPARISON_SCHEMA_NAME {
