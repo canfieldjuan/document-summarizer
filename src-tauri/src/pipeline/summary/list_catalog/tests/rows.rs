@@ -516,7 +516,7 @@ fn detached_titles_release_the_following_rows() {
 fn unquoted_neighbors_preserve_independent_fields() {
     for mid in [
         "Governing Law Illinois",
-        "Monthly Rent $2,500 per month",
+        "Monthly Rent $2,500 per furnished suite",
         "Work Description of the Project  Replace damaged flooring and sill",
         "Job Description\tRepair loose shingles",
     ] {
@@ -557,7 +557,7 @@ fn require_structural_evidence_at_a_field_boundary() {
         "Additional Handling required",
         "Additional Handling applies",
     ] {
-        assert!(quote_segments::continues_field(next), "{next}");
+        assert!(quote_segments::continues_field(next, false), "{next}");
     }
     for next in [
         "",
@@ -573,7 +573,7 @@ fn require_structural_evidence_at_a_field_boundary() {
         "Delivery Terms",
         "Fee $100",
     ] {
-        assert!(!quote_segments::continues_field(next), "{next}");
+        assert!(!quote_segments::continues_field(next, false), "{next}");
     }
 }
 
@@ -614,7 +614,7 @@ fn conditional_titles_do_not_release_fields() {
         }
         let pages = catalog(&[opening, NET]);
         assert!(quotes(&pages.pages[1]).is_empty(), "{opening}");
-        assert!(quote_segments::continues_field(opening), "{opening}");
+        assert!(quote_segments::continues_field(opening, false), "{opening}");
     }
     let text = format!("Delivery Schedule\n\n{NET}\n{VENDOR}");
     assert_eq!(quotes(&catalog(&[&text]).pages[0]), [NET, VENDOR]);
@@ -668,6 +668,8 @@ fn wrapped_sentences_keep_both_occurrences() {
         "The buyer\nmust pay on delivery.",
         "The buyer may\ninspect the goods.",
         "Charges are\npayable in full.",
+        "Service begins Monday.",
+        "Delivery begins on Monday.",
         "Service will start Monday.",
         "A deposit is required.",
     ] {
@@ -685,8 +687,6 @@ fn wrapped_sentences_keep_both_occurrences() {
 #[test]
 fn sentence_evidence_stops_at_the_first_boundary() {
     for tail in [
-        "Service begins Monday.",
-        "Delivery begins on Monday.",
         "Must pay now.",
         "The shall pay now.",
         "A 25% is charged.",
@@ -702,13 +702,7 @@ fn sentence_evidence_stops_at_the_first_boundary() {
         "For work that is already complete.",
         "Only if the buyer will pay.",
     ] {
-        assert!(quote_segments::continues_field(tail), "{tail:?}");
-    }
-    for tail in ["Delivery begins on Monday.", "Service begins Monday."] {
-        let text = format!("{NET}\n{tail}");
-        assert_eq!(quotes(&catalog(&[&text]).pages[0]), [text.as_str()]);
-        let separated = catalog(&[NET, tail]);
-        assert!(separated.pages.iter().all(|page| quotes(page).is_empty()));
+        assert!(quote_segments::continues_field(tail, false), "{tail:?}");
     }
     for tail in [
         "Governing Law Illinois",
@@ -716,7 +710,7 @@ fn sentence_evidence_stops_at_the_first_boundary() {
         "Tax: Included",
         "The buyer must pay now. Freight extra.",
     ] {
-        assert!(!quote_segments::continues_field(tail), "{tail:?}");
+        assert!(!quote_segments::continues_field(tail, false), "{tail:?}");
     }
 }
 

@@ -5686,7 +5686,7 @@ fn contract_month_value(value: &str) -> Option<u8> {
     }
 }
 
-fn contract_day_value(value: &str) -> Option<u8> {
+pub(super) fn contract_day_value(value: &str) -> Option<u8> {
     if let Ok(day) = value.parse::<u8>() {
         return (1..=31).contains(&day).then_some(day);
     }
@@ -5775,7 +5775,17 @@ fn canonical_contract_words(value: Vec<String>) -> Vec<String> {
 }
 
 pub(super) fn canonical_contract_number(raw: &str) -> Option<String> {
-    let value = raw.trim().trim_end_matches([',', '.']);
+    contract_number::<false>(raw)
+}
+
+// The historical prose reader consumes tokens with sentence punctuation.
+// A printed scalar has explicit edges and needs one consistent grouping style.
+pub(super) fn contract_number<const FIELD: bool>(raw: &str) -> Option<String> {
+    let value = if FIELD {
+        raw
+    } else {
+        raw.trim().trim_end_matches([',', '.'])
+    };
     if value.is_empty()
         || !value.chars().any(|character| character.is_ascii_digit())
         || value
@@ -5794,6 +5804,16 @@ pub(super) fn canonical_contract_number(raw: &str) -> Option<String> {
     });
     let (integer_raw, fractional) =
         decimal_index.map_or((value, ""), |index| (&value[..index], &value[index + 1..]));
+    if FIELD {
+        let mut marks = integer_raw.matches([',', '.']);
+        if let Some(group) = marks.next() {
+            if marks.any(|mark| mark != group)
+                || decimal_index.is_some_and(|i| value[i..].starts_with(group))
+            {
+                return None;
+            }
+        }
+    }
     let groups = integer_raw.split([',', '.']).collect::<Vec<_>>();
     if groups.is_empty()
         || groups[0].is_empty()
@@ -6244,6 +6264,26 @@ fn is_require_form(word: &str) -> bool {
 
 fn is_modal_anchor(word: &str) -> bool {
     is_weak_modal(word) || is_strong_modal(word) || is_require_form(word)
+}
+
+pub(super) fn finite_predicate(word: &str) -> bool {
+    is_modal_anchor(word)
+        || matches!(
+            word,
+            "is" | "are"
+                | "was"
+                | "were"
+                | "has"
+                | "have"
+                | "begins"
+                | "ends"
+                | "ensures"
+                | "guarantees"
+                | "provides"
+                | "makes"
+                | "make"
+                | "commenced"
+        )
 }
 
 pub(super) fn is_context_word(word: &str) -> bool {

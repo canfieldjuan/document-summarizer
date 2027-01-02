@@ -19,6 +19,18 @@ pub(super) fn item(text: &str) -> Option<(Marker, &str)> {
     (!eligibility::contact_value(row)).then_some((marker?, body))
 }
 
+// A noninitial ordinal or joining conjunction needs preceding context.
+// A new list and ordinary standalone sentences still start normally.
+pub(super) fn missing_introduction(text: &str) -> bool {
+    let first = text
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(first.as_str(), "and" | "or" | "but")
+        || item(text).is_some_and(|(marker, _)| marker.child_kind().is_none())
+}
+
 // A level remembers its numbering across both gaps and retained ranges.
 // A printed single I, V or X may still be a letter until a sibling settles it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -353,7 +365,7 @@ fn a_marker_on_its_own_is_a_prefix_for_the_heading_parser() {
     let source = "1.\n\nDelivery Terms. Service begins tomorrow.";
     let mut parts = super::groups(source, MAX_CLAIM_CHARACTERS)
         .into_iter()
-        .flat_map(|group| super::list_prose(source, group, false));
+        .flat_map(|group| super::list_prose(source, group, false, false));
     let mut marker = parts.next().unwrap();
     assert_eq!(&source[marker.start..marker.end], "1.");
     assert!(!marker.complete);

@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Use the same row and sentence boundaries within and across retained ranges.
-pub(in crate::pipeline::summary) fn continues_field(text: &str) -> bool {
+pub(in crate::pipeline::summary) fn continues_field(text: &str, document_end: bool) -> bool {
     let Some(line) = text.trim_start().lines().next() else {
         return false;
     };
@@ -34,65 +34,99 @@ pub(in crate::pipeline::summary) fn continues_field(text: &str) -> bool {
         || field(row)
         || independent_label(row)
         || super::blank_form_line(row)
-        || independent_sentence(text))
+        || independent_sentence(text, document_end))
 }
 
 // The first complete sentence may span several physical lines. Never
 // borrow a subject or verb from another sentence or paragraph.
-fn independent_sentence(text: &str) -> bool {
+fn independent_sentence(text: &str, document_end: bool) -> bool {
     let text = text.trim_start();
     for (start, part) in text.split_sentence_bound_indices() {
         if part.trim().is_empty() {
             return false;
         }
         let end = start + part.len();
-        if !analysis_sentence_boundary(text, 0, end, text.len(), false) {
+        if !sentence_boundary(text, 0, end, text.len(), document_end) {
             continue;
         }
-        let mut subject = false;
-        let mut words = text[..end]
-            .unicode_words()
-            .map(str::to_ascii_lowercase)
-            .peekable();
-        // “That work is excluded” has a subject after the determiner.
-        // “That is subject to change” still qualifies the preceding field.
-        words.next_if(|word| word == "that");
-        while let Some(word) = words.next() {
-            // A verb inside a subordinate clause cannot establish a main
-            // clause, as in “Due when the work is complete.”
-            if matches!(
-                word.as_str(),
-                "that"
-                    | "which"
-                    | "who"
-                    | "when"
-                    | "while"
-                    | "if"
-                    | "unless"
-                    | "until"
-                    | "where"
-                    | "once"
-                    | "because"
-                    | "before"
-                    | "after"
-                    | "as"
-            ) {
-                return false;
-            }
-            if coherent::is_strong_modal(&word) || matches!(word.as_str(), "may" | "is" | "are") {
-                return subject && words.next().is_some();
-            }
-            subject |= word.chars().any(char::is_alphabetic) && coherent::is_context_word(&word);
-        }
-        return false;
+        return main_clause(&text[..end]);
     }
     false
+}
+
+fn main_clause(text: &str) -> bool {
+    let mut subject = false;
+    let mut words = text.unicode_words().map(str::to_ascii_lowercase).peekable();
+    // “That work is excluded” has a subject after the determiner.
+    // “That is subject to change” still qualifies the preceding field.
+    words.next_if(|word| word == "that");
+    while let Some(word) = words.next() {
+        // A verb inside a subordinate clause cannot establish a main
+        // clause, as in “Due when the work is complete.”
+        if matches!(
+            word.as_str(),
+            "that"
+                | "which"
+                | "who"
+                | "when"
+                | "while"
+                | "if"
+                | "unless"
+                | "until"
+                | "where"
+                | "once"
+                | "because"
+                | "before"
+                | "after"
+                | "as"
+        ) {
+            return false;
+        }
+        if coherent::finite_predicate(&word)
+            || matches!(
+                word.as_str(),
+                "agree" | "agrees" | "pays" | "ships" | "accepts" | "delivers" | "owes"
+            )
+        {
+            return subject && words.next().is_some();
+        }
+        subject |= word.chars().any(char::is_alphabetic) && coherent::is_context_word(&word);
+    }
+    false
+}
+
+// Only complete an otherwise ambiguous abbreviation at the physical end.
+// A legal suffix alone is not a sentence and cannot supply its own subject.
+pub(super) fn sentence_boundary(
+    source: &str,
+    start: usize,
+    end: usize,
+    limit: usize,
+    document_end: bool,
+) -> bool {
+    if analysis_sentence_boundary(source, start, end, limit, false) {
+        return true;
+    }
+    if !document_end || end != source.len() {
+        return false;
+    }
+    let text = &source[start..end];
+    let mut words = text.split_whitespace().rev();
+    let suffix = words
+        .next()
+        .and_then(|s| s.strip_suffix('.'))
+        .unwrap_or_default();
+    company_suffix(suffix)
+        && words
+            .next()
+            .is_some_and(|w| w.starts_with(char::is_uppercase))
+        && main_clause(text)
 }
 
 // Neither a terminal period after a field nor a blank line before
 // one makes a condition independent of the field it qualifies.
 fn field_modifier(row: &str) -> bool {
-    qualification(row)
+    qualification(&row.replace('-', " "))
         || label_value(row).is_none()
             && matches!(
                 row.split_whitespace()
@@ -143,27 +177,84 @@ fn first_word(text: &str) -> String {
 // A title, a printed label/value column gap or a labelled amount can
 // separate two fields even when the value cannot be quoted on its own.
 fn independent_label(row: &str) -> bool {
-    complete_label(row)
-        || pairs(row).any(|(label, value)| {
-            let gap = &row[label.len()..row.len() - value.len()];
-            (gap.contains('\t') || gap.chars().count() > 1) && value.starts_with(char::is_uppercase)
-                || value
-                    .split_once(char::is_whitespace)
-                    .is_some_and(|(number, _)| amount(number))
-        })
+    complete_label(row) || independent_value(row)
+}
+
+// Recognizing a column boundary is not permission to quote an unsupported value.
+pub(super) fn independent_value(row: &str) -> bool {
+    calendar(row)
+        || !unfinished_condition(row)
+            && !super::lists::governs(row)
+            && !field_modifier(row)
+            && pairs(row).any(|(label, value)| {
+                let gap = &row[label.len()..row.len() - value.len()];
+                (gap.contains('\t') || gap.chars().count() > 1)
+                    && value.starts_with(char::is_uppercase)
+                    || value
+                        .split_once(char::is_whitespace)
+                        .is_some_and(|(number, _)| amount(number))
+            })
 }
 
 // Reuse the contract number parser. It normally accepts trailing prose
 // punctuation. Here a dangling separator could still introduce a condition.
 fn amount(value: &str) -> bool {
-    let Some(raw) = value
-        .strip_prefix(['$', '€', '£'])
-        .or_else(|| value.strip_prefix("USD"))
-    else {
-        return false;
+    let words: Vec<_> = value.split_whitespace().collect();
+    let price = match words.as_slice() {
+        [price @ .., per, unit]
+            if per.eq_ignore_ascii_case("per") && time_unit(&unit.to_ascii_lowercase()) =>
+        {
+            price
+        }
+        other => other,
     };
-    raw.ends_with(|c: char| c.is_ascii_digit())
-        && coherent::canonical_contract_number(raw).is_some()
+    let (number, suffix) = match price {
+        [digits, "%"] => return scalar(digits),
+        [single] if single.ends_with('%') => return scalar(&single[..single.len() - 1]),
+        [number @ .., code] => match currency(code) {
+            Some(unit) => (number, Some(unit)),
+            None => (price, None),
+        },
+        [] => return false,
+    };
+    let (marker, digits) = match number {
+        [single] => {
+            let at = single
+                .find(|c: char| c.is_ascii_digit())
+                .unwrap_or(single.len());
+            single.split_at(at)
+        }
+        [symbol, digits] => (*symbol, *digits),
+        _ => return false,
+    };
+    if marker.is_empty() {
+        return suffix.is_some() && scalar(digits);
+    }
+    currency(marker).is_some_and(|code| suffix.is_none_or(|s| s == code)) && scalar(digits)
+}
+
+#[derive(PartialEq, Eq)]
+enum Currency {
+    Usd,
+    Eur,
+    Gbp,
+}
+
+fn currency(token: &str) -> Option<Currency> {
+    match token {
+        "$" | "USD" => Some(Currency::Usd),
+        "€" | "EUR" => Some(Currency::Eur),
+        "£" | "GBP" => Some(Currency::Gbp),
+        _ => None,
+    }
+}
+
+fn scalar(value: &str) -> bool {
+    coherent::contract_number::<true>(value).is_some()
+}
+
+fn time_unit(word: &str) -> bool {
+    matches!(word, "hour" | "day" | "week" | "month" | "year")
 }
 
 fn date(value: &str) -> bool {
@@ -195,6 +286,20 @@ fn date(value: &str) -> bool {
 }
 
 fn calendar(value: &str) -> bool {
+    // Normalize a validated ordinal day for chrono only. The quote keeps the original bytes.
+    let words: Vec<_> = value.split_whitespace().collect();
+    if let [first, second, year] = words.as_slice() {
+        let (day, month) = if first.starts_with(|c: char| c.is_ascii_digit()) {
+            (*first, *second)
+        } else {
+            (second.strip_suffix(',').unwrap_or(second), *first)
+        };
+        if day.ends_with(char::is_alphabetic) {
+            return coherent::contract_day_value(&day.to_ascii_lowercase()).is_some_and(|d| {
+                NaiveDate::parse_from_str(&format!("{month} {d} {year}"), "%B %e %Y").is_ok()
+            });
+        }
+    }
     [
         "%B %e, %Y",
         "%b %e, %Y",
@@ -207,28 +312,45 @@ fn calendar(value: &str) -> bool {
     .any(|format| NaiveDate::parse_from_str(value, format).is_ok())
 }
 
-fn interval(value: &str) -> bool {
+// Once a count is parsed, a conflicting numeral cannot be rescued by
+// treating the beginning of the count as part of a longer label.
+fn interval(value: &str) -> Option<bool> {
     let words: Vec<_> = value
         .split_whitespace()
         .map(str::to_ascii_lowercase)
         .collect();
-    let Some((last, count)) = words.split_last() else {
-        return false;
-    };
+    let (last, count) = words.split_last()?;
     match last.as_str() {
-        "daily" | "weekly" | "biweekly" | "monthly" | "quarterly" | "annually" => count.is_empty(),
-        "hour" | "hours" | "day" | "days" | "week" | "weeks" | "month" | "months" | "year"
-        | "years" => {
+        "daily" | "weekly" | "biweekly" | "monthly" | "quarterly" | "annually" => {
+            count.is_empty().then_some(true)
+        }
+        unit if time_unit(unit.strip_suffix('s').unwrap_or(unit)) => {
             let count = match count {
                 [rest @ .., unit] if matches!(unit.as_str(), "business" | "calendar") => rest,
                 other => other,
             };
-            coherent::contract_duration_count_prefix(count)
-                .is_some_and(|(_, used)| used == count.len())
-                && !value.contains([',', ';'])
+            let (number, used) = coherent::contract_duration_count_prefix(count)?;
+            Some(
+                !value.contains([',', ';'])
+                    && match &count[used..] {
+                        [] => true,
+                        [digits] => digits
+                            .strip_prefix('(')
+                            .and_then(|v| v.strip_suffix(')'))
+                            .is_some_and(|v| v == number && v.bytes().all(|c| c.is_ascii_digit())),
+                        _ => false,
+                    },
+            )
         }
-        _ => matches!(count, [term] if term == "net") && last.parse::<u32>().is_ok(),
+        _ => matches!(count, [term] if term == "net").then(|| last.parse::<u32>().is_ok()),
     }
+}
+
+fn company_suffix(last: &str) -> bool {
+    matches!(
+        last.to_ascii_lowercase().as_str(),
+        "llc" | "llp" | "ltd" | "inc" | "corp" | "plc" | "gmbh"
+    )
 }
 
 // Require an actual party boundary and a name. Title case by itself is
@@ -279,14 +401,12 @@ fn party(label: &str, name: &str, alias: bool) -> bool {
     let Some((last, before)) = words.split_last() else {
         return false;
     };
-    let company = matches!(
-        last.to_ascii_lowercase().as_str(),
-        "llc" | "llp" | "ltd" | "inc" | "corp" | "plc" | "gmbh"
-    ) || named
-        && matches!(
-            last.to_ascii_lowercase().as_str(),
-            "company" | "limited" | "corporation"
-        );
+    let company = company_suffix(last)
+        || named
+            && matches!(
+                last.to_ascii_lowercase().as_str(),
+                "company" | "limited" | "corporation"
+            );
     // A role or legal suffix cannot close a dangling conjunction or condition.
     !joining_word(&first_word(name))
         && !open_ending(last)
@@ -304,7 +424,10 @@ fn party(label: &str, name: &str, alias: bool) -> bool {
 fn complete_label(label: &str) -> bool {
     // A heading can end in a joiner. A field cannot end mid-phrase.
     let last = label.split_whitespace().next_back().unwrap_or_default();
-    eligibility::field_title(label) && !open_ending(last)
+    currency(last).is_none()
+        && eligibility::field_title(label)
+        && !open_ending(last)
+        && !unfinished_condition(label)
 }
 
 fn open_ending(last: &str) -> bool {
@@ -334,7 +457,7 @@ fn joining_word(lower: &str) -> bool {
 // definition once. The returned slice is for parsing only, never for copying.
 fn definition(value: &str) -> Option<(&str, bool)> {
     match value.rsplit_once(" (") {
-        Some((name, suffix)) => {
+        Some((name, suffix)) if suffix.starts_with(['"', '“']) => {
             let alias = suffix.strip_suffix(')').unwrap_or_default();
             let alias = alias
                 .strip_prefix('"')
@@ -345,20 +468,29 @@ fn definition(value: &str) -> Option<(&str, bool)> {
             }
             Some((name.trim_end(), true))
         }
-        None => Some((value, false)),
+        _ => Some((value, false)),
     }
 }
 
 fn field(row: &str) -> bool {
+    if field_modifier(row) {
+        return false;
+    }
     // Try complete suffixes at word boundaries. The existing title grammar
     // bounds the label, including the lowercase joiners in “Name of the …”.
     let row = row.strip_suffix('.').unwrap_or(row);
     let Some((row, alias)) = definition(row) else {
         return false;
     };
-    pairs(row).any(|(label, value)| {
-        amount(value) || date(value) || interval(value) || party(label, value, alias)
-    })
+    for (label, value) in pairs(row) {
+        if amount(value) || date(value) || party(label, value, alias) {
+            return true;
+        }
+        if let Some(valid) = interval(value) {
+            return valid;
+        }
+    }
+    false
 }
 
 fn pairs(row: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -378,6 +510,7 @@ pub(super) fn split(
     source: &str,
     group: Unit,
     after_question: bool,
+    document_end: bool,
     parts: &mut Vec<Unit>,
     starts: &mut HashSet<usize>,
 ) {
@@ -396,10 +529,10 @@ pub(super) fn split(
             continue;
         }
         let row = &source[unit.start..unit.end];
-        if can_start && field(row) && !continues_field(&source[end..]) {
+        if can_start && field(row) && !continues_field(&source[end..], document_end) {
             let before = trimmed_unit(source, start, unit.start, true);
             if before.start < before.end {
-                list_group(source, before, after_question, parts);
+                list_group(source, before, after_question, false, parts);
             }
             start = end;
             starts.insert(unit.start);
@@ -419,6 +552,6 @@ pub(super) fn split(
     }
     let tail = trimmed_unit(source, start, group.end, true);
     if tail.start < tail.end {
-        list_group(source, tail, after_question, parts);
+        list_group(source, tail, after_question, document_end, parts);
     }
 }

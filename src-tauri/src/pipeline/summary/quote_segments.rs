@@ -15,6 +15,7 @@ pub(super) struct ListUnit {
     pub bytes: std::ops::Range<usize>,
     pub complete: bool,
     pub printed_field: bool,
+    pub document_end: bool,
 }
 
 #[cfg(test)]
@@ -165,6 +166,7 @@ fn prose_with_boundary(
 // range. Neither casing nor the final token proves sentence independence.
 #[cfg(test)]
 enum RangeEnd {
+    Missing,
     Independent,
     Unfinished,
     Question,
@@ -174,6 +176,7 @@ enum RangeEnd {
 #[cfg(test)]
 pub(super) struct ListBoundaries<'a> {
     prior: RangeEnd,
+    last_block: Option<&'a str>,
     open_list: Option<lists::Sequence>,
     repeated: std::collections::HashSet<(&'a str, usize)>,
 }
@@ -202,9 +205,19 @@ impl<'a> ListBoundaries<'a> {
         }
         Self {
             prior: RangeEnd::Independent,
+            last_block: doc
+                .pages
+                .last()
+                .and_then(|page| page.content.last())
+                .map(|b| b.block_id.as_str()),
             open_list: None,
             repeated,
         }
+    }
+
+    pub(super) fn missing_page(&mut self) {
+        self.prior = RangeEnd::Missing;
+        self.open_list = None;
     }
 
     pub(super) fn units<const PRINTED_ROWS: bool>(
@@ -219,11 +232,21 @@ impl<'a> ListBoundaries<'a> {
         let mut after_question = matches!(self.prior, RangeEnd::Question);
         let mut field_starts = std::collections::HashSet::new();
         let mut parts = Vec::new();
+        let document_end = PRINTED_ROWS
+            && self.last_block == Some(block.block_id.as_str())
+            && range.end == block.text.len();
         for group in groups(source, super::MAX_CLAIM_CHARACTERS) {
             if PRINTED_ROWS {
-                fields::split(source, group, after_question, &mut parts, &mut field_starts);
+                fields::split(
+                    source,
+                    group,
+                    after_question,
+                    document_end,
+                    &mut parts,
+                    &mut field_starts,
+                );
             } else {
-                list_group(source, group, after_question, &mut parts);
+                list_group(source, group, after_question, false, &mut parts);
             }
         }
         let starts_with_field = field_starts.contains(&(source.len() - opening.len()));
@@ -238,6 +261,7 @@ impl<'a> ListBoundaries<'a> {
         let carry = continuation.is_some()
             || match self.prior {
                 RangeEnd::Independent => false,
+                RangeEnd::Missing => lists::missing_introduction(opening),
                 RangeEnd::Question | RangeEnd::Unfinished => {
                     starts_with_field || !section_start(opening)
                 }
@@ -297,6 +321,7 @@ impl<'a> ListBoundaries<'a> {
             self.prior = if after_question {
                 RangeEnd::Question
             } else if last.complete
+                || PRINTED_ROWS && fields::independent_value(&source[last.start..last.end])
                 || last_run.finished
                 || cover
                 || self.repeated.contains(&(block.block_id.as_str(), offset))
@@ -309,19 +334,27 @@ impl<'a> ListBoundaries<'a> {
                 result[0].complete = false;
             }
         }
+        let final_offset = document_end.then(|| source.trim_end().len());
         result.into_iter().map(move |u| ListUnit {
             bytes: range.start + u.start..range.start + u.end,
             complete: u.complete,
             printed_field: field_starts.contains(&u.start),
+            document_end: final_offset == Some(u.end),
         })
     }
 }
 
 #[cfg(test)]
-fn list_group(source: &str, group: Unit, after_question: bool, parts: &mut Vec<Unit>) {
+fn list_group(
+    source: &str,
+    group: Unit,
+    after_question: bool,
+    document_end: bool,
+    parts: &mut Vec<Unit>,
+) {
     let values = form_values(&source[group.start..group.end], false);
     if values.is_empty() {
-        parts.extend(list_prose(source, group, after_question));
+        parts.extend(list_prose(source, group, after_question, document_end));
     } else {
         parts.push(Unit {
             complete: !values.iter().any(|v| unfinished_condition(v.trim_end())),
@@ -504,7 +537,7 @@ fn question(text: &str) -> bool {
 // in the preceding sentence. Offer the same sentence owner a boundary
 // immediately before a confirmed marker, retaining abbreviation protection.
 #[cfg(test)]
-fn list_prose(source: &str, group: Unit, after_question: bool) -> Vec<Unit> {
+fn list_prose(source: &str, group: Unit, after_question: bool, document_end: bool) -> Vec<Unit> {
     // Keep “No. 12.” intact. After a question, a paragraph end, a separate
     // row or the next clause distinguishes a negative from a reference.
     // Use the same decision before a marker and inside the resulting slice.
@@ -513,7 +546,7 @@ fn list_prose(source: &str, group: Unit, after_question: bool) -> Vec<Unit> {
         if lists::item(printed.trim_start()).is_some_and(|(_, body)| body.is_empty()) {
             return false;
         }
-        if analysis_sentence_boundary(source, start, end, limit, false) {
+        if fields::sentence_boundary(source, start, end, limit, document_end) {
             return true;
         }
         let token = printed.split_whitespace().next_back().unwrap_or_default();

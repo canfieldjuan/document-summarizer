@@ -1572,26 +1572,10 @@ fn claim_propositions(text: &str) -> impl Iterator<Item = String> {
 // Only explicit coordinated independent propositions introduce an actor
 // boundary. Conjoined values and shared-subject verb lists remain intact.
 fn has_finite_predicate(tokens: &[String]) -> bool {
-    tokens.iter().enumerate().any(|(index, word)| {
-        index > 0
-            && (is_modal_anchor(word)
-                || matches!(
-                    word.as_str(),
-                    "is" | "are"
-                        | "was"
-                        | "were"
-                        | "has"
-                        | "have"
-                        | "begins"
-                        | "ends"
-                        | "ensures"
-                        | "guarantees"
-                        | "provides"
-                        | "makes"
-                        | "make"
-                        | "commenced"
-                ))
-    })
+    tokens
+        .iter()
+        .enumerate()
+        .any(|(index, word)| index > 0 && finite_predicate(word))
 }
 
 fn qualifying_conjunct(tokens: &[String]) -> bool {

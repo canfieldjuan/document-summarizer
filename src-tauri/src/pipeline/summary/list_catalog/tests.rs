@@ -1978,3 +1978,5 @@ fn open_lettered_item_can_start_a_roman_sublist() {
 
 mod rows;
 pub(super) mod unreadable;
+
+mod boundaries;
