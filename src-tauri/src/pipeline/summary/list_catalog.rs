@@ -13,6 +13,7 @@ pub(super) type CatalogV2 = Catalog<true>;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Catalog<const V2: bool> {
     source: String,
+    source_chars: usize,
     pub pages: Vec<Page>,
 }
 
@@ -86,6 +87,7 @@ impl<const V2: bool> Catalog<V2> {
         let furniture = Furniture::for_policy(doc, Policy::ListV1);
         let mut catalog = Self {
             source: pages::fingerprint(doc)?,
+            source_chars: 0,
             pages,
         };
         let mut context = Context::default();
@@ -97,6 +99,13 @@ impl<const V2: bool> Catalog<V2> {
             let entry = &mut prefix[index];
             if !entry.availability.is_readable() {
                 continue;
+            }
+            // Count original ranges once, before eligibility or segmentation.
+            // No separators introduced by the classifier belong to the source.
+            for block in &page.content {
+                for &(start, end) in furniture.retained_ranges(&block.block_id) {
+                    catalog.source_chars += block.text[start..end].trim().chars().count();
+                }
             }
             let text = page
                 .content
