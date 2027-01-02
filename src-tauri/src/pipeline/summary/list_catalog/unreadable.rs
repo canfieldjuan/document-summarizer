@@ -93,6 +93,10 @@ impl CatalogV2 {
 }
 
 impl SourceEvidence<'_> {
+    pub(super) fn pages(&self) -> &[Page] {
+        self.pages
+    }
+
     // Keep the original page and span positions. Filtering before numbering
     // would change IDs on pages with a technical loss or furniture.
     pub(super) fn candidates(&self) -> impl Iterator<Item = (u32, usize, &Span)> {

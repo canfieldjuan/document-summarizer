@@ -9,7 +9,9 @@ use crate::pipeline::{
     structure::DeterministicStructureInterpreter,
 };
 
-fn from_pages(texts: &[&str]) -> (NormalizedDocument, ChunkedDocument) {
+pub(in crate::pipeline::summary::list_catalog) fn from_pages(
+    texts: &[&str],
+) -> (NormalizedDocument, ChunkedDocument) {
     let parsed = ParsedDocument {
         document_id: "public-estimate".into(),
         parser_id: "fixture".into(),

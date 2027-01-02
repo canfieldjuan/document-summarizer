@@ -1434,8 +1434,8 @@ pub(crate) fn response_format(
 }
 
 /// A schema must retain its decoder sequence until the final transport write.
-/// C9 declares this order in `required`; converting this wrapper back into a
-/// JSON Value before transmission would lose it to sorted object maps again.
+/// Converting this wrapper back into a JSON Value before transmission
+/// would lose the declared property order to sorted object maps.
 #[derive(Debug, Clone)]
 pub(crate) struct DecoderSchema {
     value: serde_json::Value,
@@ -1446,7 +1446,7 @@ impl DecoderSchema {
     pub(super) fn new(name: &str, schema: &serde_json::Value) -> Self {
         Self {
             value: decoder_compatible_schema(schema),
-            ordered: name == crate::pipeline::contracts::CLAIM_COMPARISON_SCHEMA_NAME,
+            ordered: crate::pipeline::contracts::uses_required_property_order(name),
         }
     }
 

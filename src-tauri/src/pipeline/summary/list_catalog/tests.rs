@@ -304,7 +304,7 @@ fn malformed_source_boundaries_never_reconstruct() {
     assert!(CatalogV1::build(&doc, &chunks).is_err());
 }
 
-fn block_pair(first: &str, second: &str) -> (NormalizedDocument, ChunkedDocument) {
+pub(super) fn block_pair(first: &str, second: &str) -> (NormalizedDocument, ChunkedDocument) {
     let (mut doc, mut chunks) = materiality_fixture(&[first.into(), first.into()]);
     let chunk = &mut chunks.chunks[0];
     for (index, page) in doc.pages.iter_mut().enumerate() {
@@ -1977,4 +1977,4 @@ fn open_lettered_item_can_start_a_roman_sublist() {
 }
 
 mod rows;
-mod unreadable;
+pub(super) mod unreadable;

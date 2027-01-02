@@ -3,20 +3,20 @@ use crate::pipeline::{control::CancellationToken, summary::tests::materiality_fi
 use std::sync::Mutex;
 
 #[derive(Default)]
-struct Script {
-    replies: Vec<&'static str>,
-    sent: Mutex<Vec<ModelRequest>>,
-    sized: Mutex<Vec<ModelRequest>>,
-    cancel: CancellationToken,
-    admission: Option<&'static str>,
-    context: Option<u32>,
+pub(super) struct Script {
+    pub(super) replies: Vec<&'static str>,
+    pub(super) sent: Mutex<Vec<ModelRequest>>,
+    pub(super) sized: Mutex<Vec<ModelRequest>>,
+    pub(super) cancel: CancellationToken,
+    pub(super) admission: Option<&'static str>,
+    pub(super) context: Option<u32>,
 }
 
-fn payload(req: &ModelRequest) -> Value {
+pub(super) fn payload(req: &ModelRequest) -> Value {
     serde_json::from_str(&req.user_prompt).unwrap()
 }
 
-fn fixture(text: &[&str]) -> (NormalizedDocument, ChunkedDocument) {
+pub(super) fn fixture(text: &[&str]) -> (NormalizedDocument, ChunkedDocument) {
     materiality_fixture(&text.iter().map(|s| s.to_string()).collect::<Vec<_>>())
 }
 
@@ -47,8 +47,20 @@ impl ModelRuntime for Script {
             Some("split") if payload(req)["candidates"].as_array().unwrap().len() > 1 => {
                 Err(failure("MODEL_CONTEXT_EXCEEDED"))
             }
-            Some("repair") if req.system_prompt.ends_with(REPAIR) => {
+            Some("repair")
+                if req.system_prompt.ends_with(REPAIR)
+                    || req.system_prompt.ends_with(v2::REPAIR) =>
+            {
                 Err(failure("MODEL_OUTPUT_BUDGET_EXCEEDED"))
+            }
+            Some("middle")
+                if payload(req)["candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["quote"] == "Blocked passage.") =>
+            {
+                Err(failure("MODEL_CONTEXT_EXCEEDED"))
             }
             Some("unit") if req.user_prompt.contains("Blocked") => {
                 Err(failure("MODEL_CONTEXT_EXCEEDED"))
@@ -87,6 +99,15 @@ impl ModelRuntime for Script {
                 } else {
                     script
                 });
+        }
+        if matches!(&req.output_format,ModelOutputFormat::JsonSchema{name,..} if name==v2::SCHEMA) {
+            for (_, value) in answer.as_object_mut().unwrap() {
+                *value = if script == "pair" {
+                    json!(["q_total_rate", "q_payment_due"])
+                } else {
+                    json!([value])
+                };
+            }
         }
         let text = match script {
             "fail" => return Err(failure("MODEL_TIMEOUT")),
@@ -163,6 +184,7 @@ fn pair() -> ModelRequest {
 #[test]
 fn exact_bound_schema_and_raw_reply() {
     let req = pair();
+    assert_eq!(req.system_prompt, PROMPT);
     let ModelOutputFormat::JsonSchema { name, schema } = &req.output_format else {
         panic!()
     };
