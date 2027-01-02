@@ -240,7 +240,19 @@ struct Scope<'a> {
     targets: Vec<Target<'a>>,
 }
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
+    fn new(catalog: &'a str, page: &'a Page, candidates: Vec<(Candidate<'a>, usize)>) -> Self {
+        let targets = candidates
+            .into_iter()
+            .map(|(Candidate { id, quote }, index)| Target { index, id, quote })
+            .collect();
+        Self {
+            catalog,
+            page,
+            targets,
+        }
+    }
+
     fn linked(&self, right: usize) -> bool {
         right > 0
             && right < self.targets.len()
@@ -385,15 +397,7 @@ impl Classifier<'_> {
             let outcome = if candidates.is_empty() {
                 Outcome::Empty(empty_reason(page))
             } else {
-                let targets = candidates
-                    .into_iter()
-                    .map(|(Candidate { id, quote }, index)| Target { index, id, quote })
-                    .collect();
-                let mut scope = Scope {
-                    catalog: &catalog,
-                    page,
-                    targets,
-                };
+                let mut scope = Scope::new(&catalog, page, candidates);
                 let plan = scope.plan(self, &mut excluded)?;
                 self.select(plan, &mut attempts, REPAIR, fits, admit)?
             };
@@ -491,4 +495,5 @@ impl Classification {
         Some(saved)
     }
 }
+mod selection;
 mod tests;
