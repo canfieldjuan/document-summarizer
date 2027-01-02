@@ -139,6 +139,21 @@ impl Fit<'_> {
                 reasons: self.reasons().into_iter().map(|(id, limit)| (id.to_owned(), limit)).collect(),
             }
         });
+        let failure = self.attempts.last().and_then(|attempt| attempt.failure);
+        if let Some(reason) = failure {
+            let why = match reason {
+                FailureReason::EmptySource => "there was no readable source text",
+                FailureReason::Coverage => "too few pages were represented",
+                FailureReason::Size(Limit::Items) => "the list would exceed the item limit",
+                FailureReason::Size(Limit::Bytes) => "the summary would exceed the byte limit",
+                FailureReason::Size(Limit::Length) => "the list would exceed the length limit",
+            };
+            warnings.push(PipelineWarning {
+                code: "GENERAL_LIST_WITHHELD".into(),
+                message: format!("Source-checked list withheld because {why}."),
+                stage: Some(PipelineStage::Analyze),
+            });
+        }
         if let Some(line) = &technical {
             // The list already carries the full page sets. Keep them with
             // prose when coverage fails, never in a bounded wire message.
@@ -169,7 +184,7 @@ impl Fit<'_> {
         Ok(Delivery {
             input_bytes: document.byte_size,
             input_sha256: document.content_hash.clone(),
-            failure: self.attempts.last().and_then(|attempt| attempt.failure),
+            failure,
             summary,
             source_checked,
             technical,

@@ -100,6 +100,9 @@ fn rehashed_missing_warning_fails_reopen() {
     let (receipt, original) = overflow(&db);
     let mut c = db::init_db(&db.0).unwrap();
     let restored = reopen(&mut c, &receipt.run).unwrap().delivery.unwrap();
+    let plan: Value = serde_json::from_slice(&bytes(&c, &receipt)).unwrap();
+    assert!(!plan["attempts"][0]["failure"].is_null());
+    assert_eq!(restored.failure, None);
     let list = restored.source_checked.as_ref().unwrap();
     let warning = list.warning.as_ref().unwrap();
     assert_eq!(warning.count, 1);
@@ -109,28 +112,92 @@ fn rehashed_missing_warning_fails_reopen() {
     assert_eq!(list.citations[0].quote, list.must_see.items[0].quote);
     assert_eq!(list.reasons[&warning.ids[0]], Limit::Length);
     assert_eq!(restored.summary, original.summary);
-    let mut saved = restored.summary.unwrap();
+    let saved = restored.summary.as_ref().unwrap();
     assert_eq!(saved.warnings.len(), 1);
     assert_eq!(saved.warnings[0].code, "GENERAL_LIST_MUST_SEE_OMITTED");
     assert!(saved
         .text
         .ends_with("1 must-see passage left out for space (p. 1)."));
-    let old = bytes(&c, &receipt);
-    saved.warnings.clear();
-    saved.integrity_hash = saved.calculate_integrity_hash().unwrap();
-    assert_eq!(
-        saved.integrity_hash,
-        saved.calculate_integrity_hash().unwrap()
-    );
-    let old_summary = serde_json::to_string(&original.summary).unwrap();
-    let edited = String::from_utf8(old)
-        .unwrap()
-        .replace(&old_summary, &serde_json::to_string(&saved).unwrap());
-    change(&c, &receipt, edited.as_bytes());
+    reject_removed_warning(&mut c, &receipt, saved);
+}
+
+fn reject_removed_warning(c: &mut Connection, receipt: &Receipt, original: &SummaryArtifact) {
+    let mut edited = original.clone();
+    edited.warnings.pop().unwrap();
+    edited.integrity_hash = edited.calculate_integrity_hash().unwrap();
+    let old = serde_json::to_string(original).unwrap();
+    let plan = String::from_utf8(bytes(c, receipt)).unwrap();
+    let altered = plan.replace(&old, &serde_json::to_string(&edited).unwrap());
+    assert_ne!(plan, altered);
+    change(c, receipt, altered.as_bytes());
     assert!(matches!(
-        reopen(&mut c, &receipt.run).unwrap().delivery,
+        reopen(c, &receipt.run).unwrap().delivery,
         Err(Rejection::Changed)
     ));
+}
+
+#[test]
+fn length_failure_reaches_prose_and_connect() {
+    check_withheld(
+        "q_total_rate",
+        FailureReason::Size(Limit::Length),
+        "the list would exceed the length limit",
+    );
+}
+
+#[test]
+fn coverage_failure_reaches_prose_and_connect() {
+    check_withheld(
+        "not_needed",
+        FailureReason::Coverage,
+        "too few pages were represented",
+    );
+}
+
+fn check_withheld(last: &'static str, reason: FailureReason, why: &str) {
+    let db = DatabaseFixture::new();
+    let page = format!("The seller ships on Tuesday.\n{}", sized(1450));
+    let (mut c, id) = prepare(
+        &db,
+        &["The buyer pays on Monday.", &page],
+        SummaryProfile::General,
+    );
+    summarize_chunked_document(&mut c, &FakeRuntime::healthy(), &id).unwrap();
+    let labels = decisions(&c, &id, vec!["term", "not_needed", last]);
+    let (receipt, first) = save(&mut c, &id, &labels).unwrap();
+    drop(c);
+    let mut c = db::init_db(&db.0).unwrap();
+    let result = reopen(&mut c, &id).unwrap();
+    let prose = result.prose.unwrap();
+    let d = result.delivery.unwrap();
+    assert_eq!(d.failure, Some(reason));
+    assert!(d.technical.is_none() && d.source_checked.is_none());
+    assert_eq!(d.summary, first.summary);
+    let summary = d.summary.as_ref().unwrap();
+    assert_eq!(summary.text, prose.text);
+    let [warning] = summary
+        .warnings
+        .strip_prefix(prose.warnings.as_slice())
+        .unwrap()
+    else {
+        panic!(
+            "missing single withheld warning for {reason:?}: {:?}",
+            summary.warnings
+        );
+    };
+    assert_eq!(warning.code, "GENERAL_LIST_WITHHELD");
+    assert_eq!(
+        warning.message,
+        format!("Source-checked list withheld because {why}.")
+    );
+    let source = input(&c, &d);
+    let job = d.connect(&source).unwrap();
+    d.verify_connect(&source, &job).unwrap();
+    let wire = &job.outputs[0].content.warnings;
+    assert_eq!(wire.len(), summary.warnings.len());
+    assert_eq!(wire.last().unwrap().code, warning.code);
+    assert_eq!(wire.last().unwrap().message, warning.message);
+    reject_removed_warning(&mut c, &receipt, summary);
 }
 
 #[test]
@@ -153,6 +220,10 @@ fn coherent_prose_survives_a_rejected_list() {
     let result = reopen(&mut c, &receipt.run).unwrap();
     assert_eq!(result.prose.as_ref(), Some(&old.summary));
     assert_eq!(delivered.summary, result.delivery.unwrap().summary);
+    let plan: Value = serde_json::from_slice(&bytes(&c, &receipt)).unwrap();
+    assert_eq!(plan["prose"], serde_json::to_value(&old.summary).unwrap());
+    let chunks = db::get_chunked_document(&c, &run).unwrap().unwrap();
+    assert_eq!(plan["chunks"], pages::fingerprint(&chunks).unwrap());
     let text = delivered.summary.as_ref().unwrap();
     assert!(text.warnings.starts_with(&old.summary.warnings));
     let list = delivered.source_checked.unwrap();
@@ -213,6 +284,7 @@ fn edited_citations_groups_or_warnings_never_supply_the_reopen_result() {
     assert_eq!(plan["reference_fit"], false);
     let list = delivery.source_checked.unwrap();
     let left_out = &list.must_see.items[0];
+    assert_eq!(plan["turns"], json!([[left_out.id, "Length"]]));
     let id = serde_json::to_string(&left_out.id).unwrap();
     let item = serde_json::to_string(&list.citations[0]).unwrap();
     let wrong = serde_json::to_string(left_out).unwrap();
@@ -348,6 +420,7 @@ fn connect_checks_complete_output_even_with_a_new_hash() {
     let source = input(&c, &delivery);
     let job = delivery.connect(&source).unwrap();
     delivery.verify_connect(&source, &job).unwrap();
+    assert_eq!(job.outputs[0].content.warnings.len(), 1);
     assert_eq!(
         job.outputs[0].content.warnings[0].code,
         "GENERAL_LIST_MUST_SEE_OMITTED"
@@ -421,10 +494,13 @@ fn unavailable_list_keeps_the_prose_and_full_technical_line() {
     assert_eq!(d.failure, Some(FailureReason::Coverage));
     let expected = format!("{}\n\n{}", old.summary.text, d.technical.as_ref().unwrap());
     assert_eq!(d.summary.as_ref().unwrap().text, expected);
-    assert_eq!(
-        d.connect(&input(&c, &d)).unwrap().outputs[0].content.text,
-        expected
-    );
+    let job = d.connect(&input(&c, &d)).unwrap();
+    let content = &job.outputs[0].content;
+    assert_eq!(content.text, expected);
+    let extra = &content.warnings[old.summary.warnings.len()..];
+    assert_eq!(extra.len(), 2);
+    assert_eq!(extra[0].code, "GENERAL_LIST_WITHHELD");
+    assert_eq!(extra[1].code, "GENERAL_LIST_TECHNICAL_LOSS");
 }
 
 #[test]
