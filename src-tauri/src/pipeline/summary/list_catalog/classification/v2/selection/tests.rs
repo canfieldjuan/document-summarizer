@@ -5,14 +5,14 @@ use crate::pipeline::summary::list_catalog::tests::{block_pair, unreadable::from
 
 type Input = (NormalizedDocument, ChunkedDocument);
 
-fn plan(input: &Input, saved: &Classification) -> QuestionPlan {
+pub(super) fn plan(input: &Input, saved: &Classification) -> QuestionPlan {
     let raw = serde_json::to_string(saved).unwrap();
     let receipt = pages::fingerprint(&raw).unwrap();
     let source = CatalogV2::build(&input.0, &input.1).unwrap();
     QuestionPlan::from_receipt(&raw, &receipt, &source, &input.0, &input.1).unwrap()
 }
 
-fn split(input: &Input, labels: Vec<&'static str>) -> QuestionPlan {
+pub(super) fn split(input: &Input, labels: Vec<&'static str>) -> QuestionPlan {
     let (saved, _) = classify(input, Some("split"), labels);
     plan(input, &saved)
 }

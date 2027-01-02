@@ -2831,10 +2831,14 @@ fn delivery_page_coverage_with_warnings(
         .filter(|page| native_pages.contains(page))
         .collect::<HashSet<_>>();
     let adjusted_total = native_pages.len() - material_omissions.len();
-    cited_pages.len() <= adjusted_total
-        && (cited_pages.len() as u128) * 2 >= native_pages.len() as u128
-        && adjusted_total > 0
-        && (cited_pages.len() as u128) * 5 >= (adjusted_total as u128) * 3
+    delivery_page_floors(native_pages.len(), adjusted_total, cited_pages.len())
+}
+
+fn delivery_page_floors(native: usize, adjusted: usize, cited: usize) -> bool {
+    cited <= adjusted
+        && (cited as u128) * 2 >= native as u128
+        && adjusted > 0
+        && (cited as u128) * 5 >= (adjusted as u128) * 3
 }
 
 pub(crate) fn delivery_claim_prefix_coverage_satisfied(

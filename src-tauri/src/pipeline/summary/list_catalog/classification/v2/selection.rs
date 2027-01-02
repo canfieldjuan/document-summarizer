@@ -45,6 +45,7 @@ struct Reservations {
 struct QuestionPlan {
     classification: String,
     entries: Vec<Entry>,
+    basis: fit::Basis,
 }
 
 impl QuestionPlan {
@@ -66,21 +67,24 @@ impl QuestionPlan {
         }
         reserve(&mut entries);
         Some(Self {
+            basis: fit::Basis::new(doc, source, &saved),
             classification: expected.to_owned(),
             entries,
         })
+    }
+
+    fn required_items(&self) -> impl Iterator<Item = &Passage> {
+        self.entries
+            .iter()
+            .filter(|e| !e.reserved_for.is_empty())
+            .map(|e| &e.item)
     }
 
     fn reservations(&self) -> Reservations {
         Reservations {
             version: "general_list_selection_v1",
             classification: self.classification.clone(),
-            items: self
-                .entries
-                .iter()
-                .filter(|e| !e.reserved_for.is_empty())
-                .map(|e| e.item.clone())
-                .collect(),
+            items: self.required_items().cloned().collect(),
         }
     }
 
@@ -160,4 +164,5 @@ fn reserve(entries: &mut [Entry]) {
     }
 }
 
+mod fit;
 mod tests;

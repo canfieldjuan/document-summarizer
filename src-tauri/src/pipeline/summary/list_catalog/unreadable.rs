@@ -42,6 +42,10 @@ impl TechnicalLosses {
         losses
     }
 
+    pub(super) fn unassessed(&mut self, page: u32) {
+        self.unassessed.insert(page);
+    }
+
     pub(super) fn line(&self) -> Option<String> {
         let mut sentences = Vec::new();
         for (message, pages) in [
@@ -49,17 +53,21 @@ impl TechnicalLosses {
             ("Some text could not be assessed", &self.unassessed),
         ] {
             if !pages.is_empty() {
-                let label = if pages.len() == 1 { "p." } else { "pp." };
-                let numbers = pages
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                sentences.push(format!("{message} ({label} {numbers})."));
+                sentences.push(page_message(message, pages));
             }
         }
         (!sentences.is_empty()).then(|| sentences.join(" "))
     }
+}
+
+pub(super) fn page_message(message: &str, pages: &BTreeSet<u32>) -> String {
+    let label = if pages.len() == 1 { "p." } else { "pp." };
+    let numbers = pages
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{message} ({label} {numbers}).")
 }
 
 // A known answer or party is counted once, even when several pages support it.
